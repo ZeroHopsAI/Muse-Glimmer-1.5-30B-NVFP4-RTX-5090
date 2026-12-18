@@ -1,0 +1,16 @@
+# Merge into your llama-swap config.yaml and replace /path/to with this checkout.
+# Docker's --rm removes the container after cmdStop; serve.sh also removes
+# containers left behind by a killed client on the next start.
+healthCheckTimeout: 1200
+models:
+  muse-glimmer-1.5-30b-nvfp4:
+    name: Meta Muse Glimmer 1.5 30B NVFP4 + DFlash2
+    cmd: env PORT=${PORT} /path/to/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/serve.sh
+    cmdStop: docker stop -t 30 muse-glimmer-1.5-${PORT}-${PID}
+    proxy: http://127.0.0.1:${PORT}
+    checkEndpoint: /health
+    capabilities:
+      in: [text, image]
+      out: [text]
+      tools: true
+      context: 262144

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/config.sh"
+command -v docker >/dev/null || { echo "[muse-glimmer] Docker is required" >&2; exit 1; }
+
+docker pull "$BASE_IMAGE"
+mkdir -p "$MODEL_DIR" "$DRAFT_DIR"
+fetch() {
+  local repo="$1" rev="$2" dir="$3"
+  if [[ -f "$dir/.installed-revision" && "$(cat "$dir/.installed-revision")" == "$rev" ]]; then
+    echo "[muse-glimmer] reusing $repo@$rev in $dir"
+    return 0
+  fi
+  docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp ${HF_TOKEN:+-e HF_TOKEN} \
+    -v "$dir:/model" -v "$SCRIPT_DIR/scripts/fetch_model.py:/opt/fetch_model.py:ro" \
+    --entrypoint python3 "$BASE_IMAGE" -I /opt/fetch_model.py "$repo" "$rev" /model
+}
+fetch "$MODEL_REPO" "$MODEL_REVISION" "$MODEL_DIR"
+fetch "$DRAFT_REPO" "$DRAFT_REVISION" "$DRAFT_DIR"
+
+docker build --pull=false --build-arg BASE_IMAGE="$BASE_IMAGE" \
+  --label "muse-glimmer.base-image=$BASE_IMAGE" -t "$IMAGE" "$SCRIPT_DIR/image"
+docker volume create "$CACHE_VOLUME" >/dev/null
+echo "[muse-glimmer] installed $MODEL_REPO@$MODEL_REVISION + $DRAFT_REPO@$DRAFT_REVISION and built $IMAGE"
