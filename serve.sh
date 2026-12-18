@@ -34,7 +34,7 @@ done
 ARGS=(/models/Muse-Glimmer-1.5-30B-NVFP4
   --served-model-name "$SERVED_MODEL_ID"
   --host 0.0.0.0 --port 8000 --tensor-parallel-size 1
-  --max-model-len "${MAX_MODEL_LEN:-262144}"
+  --max-model-len "${MAX_MODEL_LEN:-1048576}"
   --max-num-seqs "${MAX_NUM_SEQS:-4}"
   --gpu-memory-utilization "${GPU_UTIL:-0.95}"
   --kv-cache-dtype "${KV_CACHE_DTYPE:-nvfp4_swa_fp8}"

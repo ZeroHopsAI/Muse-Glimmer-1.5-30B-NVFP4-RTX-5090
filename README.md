@@ -6,20 +6,22 @@
 
 Serve [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
 with its [DFlash-2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
-on one 32 GB RTX 5090 with 262,144-token context, `nvfp4_swa_fp8` hybrid KV
+on one 32 GB RTX 5090 with the full **1,048,576-token (1M) context**, `nvfp4_swa_fp8` hybrid KV
 cache, reasoning, tool calling, and image input.
 
 The checkpoints run as published (Meta's ModelOpt NVFP4/W4A16/MXFP8 package,
 nothing requantized). It builds a minimal patch layer on top of the pinned
 `vllm/vllm-openai` nightly image (`v0.36.0rc1`, CUDA 13.2, FlashInfer 0.7.7)
 applying upstream [vLLM PR #75696](https://github.com/vllm-project/vllm/pull/75696)
-for Muse Glimmer 1.5 support.
+for Muse Glimmer 1.5 support and [patch_nvfp4_kv_page.py](image/patch_nvfp4_kv_page.py)
+to fix an 85.9% NVFP4 KV page-padding loss when paired with the 8-KV-head DFlash-2
+drafter (expanding the GPU KV pool 4x from 289K to 1.15M tokens in the same 10.08 GiB).
 
 | | Default configuration |
 | --- | --- |
-| Engine | vLLM `v0.36.0rc1` nightly (`bbeefbde4d`) + [PR #75696](https://github.com/vllm-project/vllm/pull/75696), FlashInfer `0.7.7` SM120 XQA |
+| Engine | vLLM `v0.36.0rc1` nightly (`bbeefbde4d`) + [PR #75696](https://github.com/vllm-project/vllm/pull/75696) + NVFP4 KV page patch, FlashInfer `0.7.7` SM120 XQA |
 | Checkpoints | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (17.43 GB) + `-assistant` DFlash-2 drafter (1.87 GB) |
-| Context & KV cache | **262,144** max context, **289,838** GPU KV tokens (`10.08 GiB`), `nvfp4_swa_fp8` (NVFP4 on 13 global layers, FP8 on 39 SWA-2048 layers) |
+| Context & KV cache | **1,048,576** max context, **1,155,423** GPU KV tokens (`10.08 GiB`), `nvfp4_swa_fp8` (NVFP4 on 13 global layers, FP8 on 39 SWA-2048 layers) |
 | Single-stream decode (`C=1`, `T=1.0`) | **139 tok/s** prose, **294 tok/s** reasoning, **378 tok/s** code (`15.6 ms/step`, DFlash-2 `num_spec_tokens=15`) |
 | Single-stream decode (`C=1`, `T=0`) | **145 tok/s** prose, **431 tok/s** reasoning, **381 tok/s** code (up to **521 tok/s**) |
 | Cold prefill | **10.3K tok/s** at 4K (`0.44 s`), **8.8K tok/s** at 32K (`3.99 s`), **5.5K tok/s** at 131K (`25.4 s`), **3.9K tok/s** at 240K (`65.7 s`) |
@@ -65,7 +67,7 @@ Override via environment variables before calling `serve.sh` or `start.sh`:
 | `BIND_ADDRESS` | `127.0.0.1` | Host interface to bind |
 | `GPU_UUID` / `GPU` | `0` | Single GPU UUID or index |
 | `SERVED_MODEL_ID` | `muse-glimmer-1.5-30b-nvfp4` | OpenAI API `model` name |
-| `MAX_MODEL_LEN` | `262144` | Maximum sequence length |
+| `MAX_MODEL_LEN` | `1048576` | Maximum sequence length (full 1M native context) |
 | `MAX_NUM_SEQS` | `4` | Maximum concurrent sequences |
 | `GPU_UTIL` | `0.95` | `--gpu-memory-utilization` |
 | `KV_CACHE_DTYPE` | `nvfp4_swa_fp8` | KV cache format (`nvfp4_swa_fp8` or `auto` for BF16) |
@@ -84,8 +86,10 @@ Override via environment variables before calling `serve.sh` or `start.sh`:
 
 Measured on December 18, 2026 on a single dedicated RTX 5090 (driver `595.112.07`,
 CUDA 13.2) through `llama-swap` with repository defaults (`nvfp4_swa_fp8` KV,
-DFlash-2 `num_spec_tokens=15`, `max_model_len=262144`, `max_num_seqs=4`).
-Peak VRAM stayed flat at `29,808 / 32,607 MiB` across all runs (max GPU temp `76 °C`).
+DFlash-2 `num_spec_tokens=15`, `max_model_len=1048576`, `max_num_seqs=4`).
+Peak VRAM stayed flat at `29,892 / 32,607 MiB` across all runs (max GPU temp `76 °C`).
+Prefill throughput and decode verify step time (`15.6 ms/step`) were unchanged after
+the 1M NVFP4 KV page patch (`4K`: `10,241 tok/s`, `32K`: `8,831 tok/s`, `15.56–15.65 ms/step`).
 
 ### Cold prefill
 
@@ -138,6 +142,12 @@ reading ~17.5 GB of active LLM + drafter weights per verify step.
 | 1 | **275.1** | 275.5 | 4.33 | 15.59 ms |
 | 2 | **580.3** | 298.3 | 4.79 | 15.86 ms |
 | 4 | **884.9** | 233.5 | 4.43 | 18.96 ms |
+
+### Needle retrieval & prefix cache (patched 1M KV pool)
+
+Verified exact 8-digit vault-code recall across 4K sub-block depths (`11%`, `37%`, `63%`, `89%`),
+32K cold + 35,328-token prefix-cached follow-up (`0.067 s` TTFT), 128K (`137,301` tokens),
+and 300K (`321,636` tokens, `95.67 s` TTFT, `230.1 tok/s` decode): **8/8 passed**.
 
 ## License
 
