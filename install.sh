@@ -4,7 +4,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/config.sh"
 command -v docker >/dev/null || { echo "[muse-glimmer] Docker is required" >&2; exit 1; }
 
-docker pull "$BASE_IMAGE"
+# The base is content-addressed. A local match needs no registry request.
+if ! docker image inspect "$BASE_IMAGE" >/dev/null 2>&1; then
+  docker pull "$BASE_IMAGE"
+fi
 mkdir -p "$MODEL_DIR" "$DRAFT_DIR"
 fetch() {
   local repo="$1" rev="$2" dir="$3"
@@ -18,6 +21,8 @@ fetch() {
 }
 fetch "$MODEL_REPO" "$MODEL_REVISION" "$MODEL_DIR"
 fetch "$DRAFT_REPO" "$DRAFT_REVISION" "$DRAFT_DIR"
+# Reused snapshots also need a content check before replacing the serving image.
+bash "$SCRIPT_DIR/scripts/verify_weights.sh"
 
 docker build --pull=false --build-arg BASE_IMAGE="$BASE_IMAGE" \
   --label "muse-glimmer.base-image=$BASE_IMAGE" \
