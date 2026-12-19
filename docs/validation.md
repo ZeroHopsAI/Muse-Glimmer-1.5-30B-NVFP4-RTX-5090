@@ -1,0 +1,194 @@
+# Validate a Muse Glimmer installation
+
+Run these commands from the repository root. The live checks use Python 3 and an already
+running, ready server. Set `URL` and `MODEL` to match its port and served model ID.
+
+```bash
+URL=http://127.0.0.1:8032
+MODEL=muse-glimmer-1.5-30b-nvfp4
+REPORTS=$(mktemp -d)
+```
+
+## Verify the weights
+
+```bash
+./scripts/verify_weights.sh
+```
+
+The installer runs this check on both newly downloaded and reused snapshots before
+building the image. It uses GNU `sha256sum`. The script honors
+`MODEL_ROOT`, `MODEL_DIR`, and `DRAFT_DIR` from `config.sh` and verifies
+the pinned revisions and SHA-256 digests of five target shards, one draft shard
+and 12 runtime files. The latter include the tokenizer, chat template, processor,
+sampling defaults, weight indexes and both models' quantization settings.
+Missing files, revision or shard count mismatches, and checksum errors fail the check.
+`filefrag` extent counts are informational. A failed check leaves existing files
+untouched. To retry a damaged snapshot without replacing it, point its directory
+override at a fresh location when running the installer and the server.
+
+## Check response quality
+
+Capture a serial reference from the original v2 server, then compare the candidate.
+Set `BASELINE_URL` for a separate reference endpoint. If both builds use `URL`,
+switch the running server after saving the reference and before replaying the gate.
+
+```bash
+python3 scripts/quality_gate.py --base-url "${BASELINE_URL:-$URL}" --model "$MODEL" \
+  --serial --output "$REPORTS/v2-serial.json"
+python3 scripts/quality_gate.py --base-url "$URL" --model "$MODEL" --serial \
+  --baseline "$REPORTS/v2-serial.json" --output "$REPORTS/candidate-serial.json"
+```
+
+Start each shared-cache replay with the same request history. To compare cold
+requests, add `--cold` to **both** serial commands and use fresh report paths.
+Each sample then gets its own cache salt and must report zero cached tokens.
+Keep the shared-cache results. A different prompt that populated a shared prefix
+can change subsequent reasoning even at `C=1` on v2.
+
+Run the strict concurrency diagnostic separately on the server under test.
+
+```bash
+python3 scripts/quality_gate.py --base-url "$URL" --model "$MODEL" \
+  --output "$REPORTS/strict.json"
+```
+
+The gate checks reasoning and its token counts, tool calls, and structured JSON at `T=0`.
+It takes four samples per probe at each selected concurrency, with synchronized starts
+at `C=4`. Add `--anthropic` to include the Messages API and use it in both comparison runs.
+Baselines must pass and match the model, probe set, cache mode and concurrency levels.
+The original v2 also shows reasoning variation at `T=0` under `C=4`. The strict gate flags it.
+API or response validation errors, changes to reasoning or output fingerprints or
+reported OpenAI reasoning counts, and invalid baselines fail the gate. The JSON report
+records issues and hashes. Exit status is `0` for pass, `1` for failure, and `2` for CLI
+or report-writing errors.
+
+## Run the benchmark
+
+```bash
+python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
+  --output "$REPORTS/benchmark.json"
+python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
+  --cases mixed --size 98304 --repeats 3 --output "$REPORTS/mixed-105k.json"
+python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
+  --cases prefill-first code-first --size 105000 --repeats 3 --output "$REPORTS/sustained.json"
+python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
+  --stream-decode --cases tutorial:4:0 prose:4:1 --output "$REPORTS/streamed.json"
+python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
+  --cases edit-32768 edit-105000 --repeats 3 --output "$REPORTS/edits.json"
+python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
+  --cases fanout-32768 isolated-32768 --repeats 3 --output "$REPORTS/fanout.json"
+python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
+  --cases recall-1047936 --repeats 1 --output "$REPORTS/recall.json"
+```
+
+The default sweep makes 45 attempts across nine cases and five repeats after two warmup
+requests. It covers six decode cases, exact 4,096- and 32,768-token cold prefills,
+and a mixed probe with a nominal size of 24,576 and about 26K actual prompt tokens.
+The optional mixed command above uses a nominal size of 98,304 for about 105K actual
+tokens. The report gives the measured count in `long_tokens`. Use a fresh output path.
+If a warmup fails, the report records `warmup_error` and the script exits before
+timing any trials. During the sweep, failed attempts stay in the report and
+make the command exit nonzero. Only successful trials contribute to medians.
+
+Cold requests use a fresh prefix-cache salt and must report zero cached prompt tokens.
+The prefill cases size the chat prompt via `/tokenize` outside the timed request and
+require the reported length and the exact vault code. Prefill throughput divides prompt
+tokens by server time to first token (TTFT), measured from scheduling with queue time
+reported separately. Decode cases require the full token cap and DFlash-2 metrics.
+`decode_tps` excludes one first token per request and divides by summed server generation
+time. `wall_tps` at `C=4` is aggregate client-wall throughput and includes prefill.
+
+`--stream-decode` also reports `stream_decode_tps` for decode cases. It counts all
+generated token IDs, including reasoning, after each stream's first token-bearing
+event. It divides their sum by the interval from the earliest such first event to
+the latest token-bearing event across the batch. The streams must overlap. This
+measures what a client receives, including any delays between streams. Compare
+streaming runs with streaming runs.
+
+Each `edit-N` trial primes a fresh session with an exact `N`-token prompt, changes
+one digit of a code about 90% through it and repeats the lookup with the same
+salt. Both answers must be exact. The benchmark compares rendered token IDs
+with the IDs returned by each completion and bounds the reported hit count
+by their common prefix. A zero-hit edit is a valid cache miss. Compare
+`edited_cached_tokens`, `edited_ttft_ms` and `edited_wall_ms` across servers.
+To reproduce the cache comparison, keep `PREFILL_YIELD=short` on both launches.
+Run the edit command above first with `PREFIX_CACHE_RETENTION_INTERVAL=0`, then
+restart with `PREFIX_CACHE_RETENTION_INTERVAL=8192` and use a new output file.
+Use a multiple of the scheduler block size (64 tokens on the default recipe).
+Each additional checkpoint can retain sliding-window KV blocks. Test multiple
+active documents when deciding how often to save them.
+
+`fanout-N` submits four concurrent lookups with a fresh shared cache salt.
+`isolated-N` uses the same rendered prompts and a separate salt per client.
+Both allow up to 1,024 completion tokens per lookup, including reasoning.
+An exact answer must finish naturally. A length cutoff fails the trial.
+Each prompt has `N` tokens, with about 640 differing tokens at the end.
+All four clients must overlap in wall time and return their own exact codes.
+The benchmark verifies every prompt token ID, requires at least one cold
+request in each group and checks that isolated requests have no cache hits.
+
+Compare `group_wall_ms` and `duplicated_shared_prefix_tokens`. The latter
+counts common-prefix tokens billed as uncached beyond the first copy. It
+does not include internal retries after preemption. Client overlap alone
+cannot establish simultaneous GPU execution.
+
+`recall-N` checks codes about 10%, 50% and 90% through a document of 2,048 to
+1,047,936 prompt tokens. It reserves 640 tokens for reasoning and the answer.
+One fresh salt covers the cold lookup and two follow-ups. Both follow-ups must
+reuse at least 95% of the prompt. Every lookup must match the IDs from
+`/tokenize`, return its exact code and stop naturally. The nonstreaming client
+reports server TTFT and wall time including prompt ID transfer. A recall-only
+run skips the two warmup requests. Use `recall-32768` for a short rehearsal.
+
+The sustained cases pair a 512-token greedy code reply with an exact-size cold
+retrieval. Both stream. `prefill-first` starts the code request after `--delay`
+seconds. `code-first` starts retrieval after the first code token event and checks
+that prefill began before the code stream finished. Compare time to 128 IDs
+(`code_128_ms`), time to all generated IDs (`code_last_ms`), the longest gap
+between token events (`code_max_gap_ms`), and total retrieval time
+(`long_wall_ms`). IDs include reasoning. A short wait for the first token alone
+can hide a stalled stream.
+
+Mixed sends a short streamed arithmetic probe after a default 0.30-second delay and
+requires both exact answers. The short client TTFT starts just before the HTTP request
+and ends when the first token IDs arrive. The overlap check bounds events on the client
+clock using server durations converted to seconds.
+
+- Latest long scheduling time is long client end minus long server TTFT and generation time.
+- Earliest long first token is long client start plus long server queue time and TTFT.
+- Latest short enqueue time is short client start plus short client TTFT minus short
+  server queue time and TTFT.
+
+Overlap requires this order within the long client interval. The long scheduling bound
+is strictly before short client start, which is at or before the short enqueue bound,
+which is strictly before the long first-token bound.
+Unconfirmed overlap, API errors, incomplete replies or metrics, cache hits, and failed
+answer or length checks fail trials. Any failed trial gives exit `1`. The JSON records
+failures and summarizes successful trials only. A warmup error aborts before the sweep.
+
+## Check streaming on the live server
+
+```bash
+MUSE_LIVE_BASE_URL="$URL" MUSE_LIVE_MODEL="$MODEL" \
+  python3 -m unittest discover -s tests -p test_live_streaming.py -v
+```
+
+These opt-in checks exercise OpenAI chat and Anthropic Messages with about 158K
+input tokens each. The default 15-second heartbeat must arrive before generated
+content. Each stream must finish with the correct code and usage. A separate echo
+request checks prompt-token details in continuous usage. If the server finishes
+prefill faster than the heartbeat interval, increase `MUSE_LIVE_PROMPT_SIZE` or
+set a shorter `SSE_KEEP_ALIVE_INTERVAL` when launching it.
+
+## Run tests in the built image without a GPU
+
+```bash
+source ./config.sh
+docker run --rm --network none -e NVIDIA_VISIBLE_DEVICES=void \
+  -v "$PWD:/repo:ro" -v "$MODEL_DIR:/model:ro" -e MODEL_DIR=/model \
+  -w /repo --entrypoint python3 "$IMAGE" \
+  -B -m pytest -p no:cacheprovider tests
+```
+
+The tokenizer mount lets the prompt token cache and reasoning parser tests
+compare against the installed Muse tokenizer. Without it they are skipped.

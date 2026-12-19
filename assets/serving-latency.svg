@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="578" viewBox="0 0 1000 578" role="img" aria-labelledby="title desc">
+<title id="title">Median time for an interactive request and its competing long request</title>
+<desc id="desc">The opt-in scheduler reduces interactive latency and increases time spent on the concurrent retrieval. All labels are in seconds. Short reply with 26K took 2.48 seconds on v2 and 0.19 seconds on v3. The competing long request took 2.92 and 3.03 seconds. Short reply with 105K took 15.31 seconds on v2 and 0.32 seconds on v3. The competing long request took 15.77 and 15.86 seconds. Code joins 105K took 16.81 seconds on v2 and 3.35 seconds on v3. The competing long request took 15.61 and 17.05 seconds. 105K joins code took 15.76 seconds on v2 and 3.04 seconds on v3. The competing long request took 15.10 and 16.86 seconds. Tools and lookups took 13.11 seconds on v2 and 0.42 seconds on v3. The competing long request took 16.12 and 17.55 seconds. One warm follow-up took 15.23 seconds on v2 and 0.42 seconds on v3. The competing long request took 15.76 and 15.90 seconds. Three warm follow-ups took 15.09 seconds on v2 and 0.41 seconds on v3. The competing long request took 15.70 and 16.12 seconds.</desc>
+<style>text{font-family:system-ui,sans-serif;font-size:16px;fill:#edf3fa}.title{font-size:24px;font-weight:650}.sub{fill:#b4c2d5;font-size:14px}.head{font-size:17px;font-weight:650}.value{font-size:15px;fill:#c4ccda;font-variant-numeric:tabular-nums}.new{fill:#58e5c7;font-weight:600}</style>
+<rect x="0.00" y="0" width="1000.00" height="578" rx="16" fill="#111720"/>
+<text x="27" y="39" text-anchor="start" class="title">Response times during a long prefill</text>
+<text x="27" y="65" text-anchor="start" class="sub">Median seconds on one RTX 5090. Lower is faster.</text>
+<rect x="608.00" y="29" width="13.00" height="13" rx="3" fill="#899bb8"/>
+<text x="631" y="41" text-anchor="start" class="">v2</text>
+<rect x="695.00" y="29" width="13.00" height="13" rx="3" fill="#31d4b0"/>
+<text x="718" y="41" text-anchor="start" class="value new">v3 with PREFILL_YIELD=short</text>
+<text x="27" y="103" text-anchor="start" class="head">Workload</text>
+<text x="268" y="103" text-anchor="start" class="head">Interactive response</text>
+<path d="M268 137L268 534" stroke="#283343"/>
+<text x="268" y="127" text-anchor="middle" class="sub">0s</text>
+<path d="M333 137L333 534" stroke="#283343"/>
+<text x="333" y="127" text-anchor="middle" class="sub">5s</text>
+<path d="M398 137L398 534" stroke="#283343"/>
+<text x="398" y="127" text-anchor="middle" class="sub">10s</text>
+<path d="M463 137L463 534" stroke="#283343"/>
+<text x="463" y="127" text-anchor="middle" class="sub">15s</text>
+<path d="M528 137L528 534" stroke="#283343"/>
+<text x="528" y="127" text-anchor="middle" class="sub">20s</text>
+<text x="638" y="103" text-anchor="start" class="head">Competing long request</text>
+<path d="M638 137L638 534" stroke="#283343"/>
+<text x="638" y="127" text-anchor="middle" class="sub">0s</text>
+<path d="M703 137L703 534" stroke="#283343"/>
+<text x="703" y="127" text-anchor="middle" class="sub">5s</text>
+<path d="M768 137L768 534" stroke="#283343"/>
+<text x="768" y="127" text-anchor="middle" class="sub">10s</text>
+<path d="M833 137L833 534" stroke="#283343"/>
+<text x="833" y="127" text-anchor="middle" class="sub">15s</text>
+<path d="M898 137L898 534" stroke="#283343"/>
+<text x="898" y="127" text-anchor="middle" class="sub">20s</text>
+<path d="M25 138L975 138" stroke="#2b3544"/>
+<text x="27" y="172" text-anchor="start" class="">Short reply with 26K</text>
+<rect x="268.00" y="150" width="32.30" height="10" rx="2" fill="#899bb8"/>
+<text x="592" y="160" text-anchor="end" class="value">2.48</text>
+<rect x="268.00" y="171" width="2.41" height="10" rx="2" fill="#31d4b0"/>
+<text x="592" y="181" text-anchor="end" class="value new">0.19</text>
+<rect x="638.00" y="150" width="37.98" height="10" rx="2" fill="#899bb8"/>
+<text x="962" y="160" text-anchor="end" class="value">2.92</text>
+<rect x="638.00" y="171" width="39.36" height="10" rx="2" fill="#31d4b0"/>
+<text x="962" y="181" text-anchor="end" class="value new">3.03</text>
+<path d="M25 194L975 194" stroke="#2b3544"/>
+<text x="27" y="228" text-anchor="start" class="">Short reply with 105K</text>
+<rect x="268.00" y="206" width="198.97" height="10" rx="2" fill="#899bb8"/>
+<text x="592" y="216" text-anchor="end" class="value">15.31</text>
+<rect x="268.00" y="227" width="4.21" height="10" rx="2" fill="#31d4b0"/>
+<text x="592" y="237" text-anchor="end" class="value new">0.32</text>
+<rect x="638.00" y="206" width="205.01" height="10" rx="2" fill="#899bb8"/>
+<text x="962" y="216" text-anchor="end" class="value">15.77</text>
+<rect x="638.00" y="227" width="206.18" height="10" rx="2" fill="#31d4b0"/>
+<text x="962" y="237" text-anchor="end" class="value new">15.86</text>
+<path d="M25 250L975 250" stroke="#2b3544"/>
+<text x="27" y="284" text-anchor="start" class="">Code joins 105K</text>
+<rect x="268.00" y="262" width="218.50" height="10" rx="2" fill="#899bb8"/>
+<text x="592" y="272" text-anchor="end" class="value">16.81</text>
+<rect x="268.00" y="283" width="43.49" height="10" rx="2" fill="#31d4b0"/>
+<text x="592" y="293" text-anchor="end" class="value new">3.35</text>
+<rect x="638.00" y="262" width="202.89" height="10" rx="2" fill="#899bb8"/>
+<text x="962" y="272" text-anchor="end" class="value">15.61</text>
+<rect x="638.00" y="283" width="221.68" height="10" rx="2" fill="#31d4b0"/>
+<text x="962" y="293" text-anchor="end" class="value new">17.05</text>
+<path d="M25 306L975 306" stroke="#2b3544"/>
+<text x="27" y="340" text-anchor="start" class="">105K joins code</text>
+<rect x="268.00" y="318" width="204.88" height="10" rx="2" fill="#899bb8"/>
+<text x="592" y="328" text-anchor="end" class="value">15.76</text>
+<rect x="268.00" y="339" width="39.57" height="10" rx="2" fill="#31d4b0"/>
+<text x="592" y="349" text-anchor="end" class="value new">3.04</text>
+<rect x="638.00" y="318" width="196.25" height="10" rx="2" fill="#899bb8"/>
+<text x="962" y="328" text-anchor="end" class="value">15.10</text>
+<rect x="638.00" y="339" width="219.17" height="10" rx="2" fill="#31d4b0"/>
+<text x="962" y="349" text-anchor="end" class="value new">16.86</text>
+<path d="M25 362L975 362" stroke="#2b3544"/>
+<text x="27" y="396" text-anchor="start" class="">Tools and lookups</text>
+<rect x="268.00" y="374" width="170.39" height="10" rx="2" fill="#899bb8"/>
+<text x="592" y="384" text-anchor="end" class="value">13.11</text>
+<rect x="268.00" y="395" width="5.46" height="10" rx="2" fill="#31d4b0"/>
+<text x="592" y="405" text-anchor="end" class="value new">0.42</text>
+<rect x="638.00" y="374" width="209.56" height="10" rx="2" fill="#899bb8"/>
+<text x="962" y="384" text-anchor="end" class="value">16.12</text>
+<rect x="638.00" y="395" width="228.17" height="10" rx="2" fill="#31d4b0"/>
+<text x="962" y="405" text-anchor="end" class="value new">17.55</text>
+<path d="M25 418L975 418" stroke="#2b3544"/>
+<text x="27" y="452" text-anchor="start" class="">One warm follow-up</text>
+<rect x="268.00" y="430" width="198.00" height="10" rx="2" fill="#899bb8"/>
+<text x="592" y="440" text-anchor="end" class="value">15.23</text>
+<rect x="268.00" y="451" width="5.42" height="10" rx="2" fill="#31d4b0"/>
+<text x="592" y="461" text-anchor="end" class="value new">0.42</text>
+<rect x="638.00" y="430" width="204.92" height="10" rx="2" fill="#899bb8"/>
+<text x="962" y="440" text-anchor="end" class="value">15.76</text>
+<rect x="638.00" y="451" width="206.69" height="10" rx="2" fill="#31d4b0"/>
+<text x="962" y="461" text-anchor="end" class="value new">15.90</text>
+<path d="M25 474L975 474" stroke="#2b3544"/>
+<text x="27" y="508" text-anchor="start" class="">Three warm follow-ups</text>
+<rect x="268.00" y="486" width="196.22" height="10" rx="2" fill="#899bb8"/>
+<text x="592" y="496" text-anchor="end" class="value">15.09</text>
+<rect x="268.00" y="507" width="5.35" height="10" rx="2" fill="#31d4b0"/>
+<text x="592" y="517" text-anchor="end" class="value new">0.41</text>
+<rect x="638.00" y="486" width="204.15" height="10" rx="2" fill="#899bb8"/>
+<text x="962" y="496" text-anchor="end" class="value">15.70</text>
+<rect x="638.00" y="507" width="209.55" height="10" rx="2" fill="#31d4b0"/>
+<text x="962" y="517" text-anchor="end" class="value new">16.12</text>
+<path d="M25 531L975 531" stroke="#2b3544"/>
+<text x="27" y="560" text-anchor="start" class="sub">Code ends at 512 generated tokens. Warm requests reuse 28K to 34K tokens. All but the first row compete with 105K.</text>
+</svg>
