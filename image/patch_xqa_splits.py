@@ -15,6 +15,7 @@ scaling the sm_count passed to xqa_module.xqa() targets ~2 waves per SM
 preserving the exact compiled kernel and page-table indexing.
 """
 from pathlib import Path
+
 import flashinfer
 
 p = Path(flashinfer.__file__).resolve().parent / "xqa.py"

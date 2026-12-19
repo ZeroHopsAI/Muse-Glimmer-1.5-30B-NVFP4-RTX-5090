@@ -12,6 +12,7 @@ On Muse Glimmer 1.5 with `nvfp4_swa_fp8` and the 8-KV-head DFlash-2 drafter:
   global KV cache capacity to >1M tokens on a single 32 GB RTX 5090.
 """
 from pathlib import Path
+
 import vllm
 
 path = Path(vllm.__file__).resolve().parent / "v1/core/kv_cache_planning.py"

@@ -1,7 +1,7 @@
 """Download a pinned Hugging Face snapshot and verify sizes, shards, and revision."""
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 from huggingface_hub import HfApi, snapshot_download
 

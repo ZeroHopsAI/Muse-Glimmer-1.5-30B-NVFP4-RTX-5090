@@ -10,6 +10,7 @@
    each layer's exact native weight_scale_2).
 """
 from pathlib import Path
+
 import vllm
 
 root = Path(vllm.__file__).resolve().parent

@@ -13,6 +13,7 @@
    stay inline instead of invalidating the conversation prefix cache.
 """
 from pathlib import Path
+
 import vllm
 
 root = Path(vllm.__file__).resolve().parent
