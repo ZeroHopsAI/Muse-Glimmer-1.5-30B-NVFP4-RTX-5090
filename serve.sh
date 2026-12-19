@@ -40,7 +40,9 @@ done
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-nvfp4}"
 KV_CACHE_SKIP_LAYERS="${KV_CACHE_SKIP_LAYERS:-sliding_window}"
 KV_CACHE_LAYOUT="${KV_CACHE_LAYOUT:-BLNHC}"
-MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+# 4,032 tokens launch 1,008 global-attention blocks, within three passes of
+# 340 on the 170 SMs. At 4,096 the four extra blocks cost a fourth pass.
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4032}"
 TEXT_ONLY="${TEXT_ONLY:-0}"
 SKIP_MM_PROFILING="${SKIP_MM_PROFILING:-1}"
 
