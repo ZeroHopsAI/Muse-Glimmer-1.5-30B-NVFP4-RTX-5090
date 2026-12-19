@@ -58,6 +58,7 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("--scheduler-cls", args)
         self.assertIn("CUDA_CACHE_PATH=/root/.cache/nv-compute", args)
         self.assertIn("CUDA_CACHE_MAXSIZE=4294967296", args)
+        self.assertIn("VLLM_MUSE_PROMPT_TOKEN_CACHE=1", args)
         self.assertEqual(sum(v.endswith(":ro") for v in args), 2)
         for flag, value in [("--sse-keep-alive-interval", "15"), ("--kv-cache-dtype", "nvfp4"),
                             ("--kv-cache-dtype-skip-layers", "sliding_window"),
@@ -80,6 +81,8 @@ class LauncherTests(unittest.TestCase):
         self.assertNotIn("--limit-mm-per-prompt", args)
         self.assertEqual(args[args.index("--scheduler-cls") + 1], "vllm.v1.core.sched.muse_scheduler.MuseScheduler")
         self.launch(fail="PREFILL_YIELD", PREFILL_YIELD="typo")
+        self.assertIn("VLLM_MUSE_PROMPT_TOKEN_CACHE=0", self.launch(PROMPT_TOKEN_CACHE="0"))
+        self.launch(fail="PROMPT_TOKEN_CACHE", PROMPT_TOKEN_CACHE="yes")
         for value in ("0.1", "-1", "nan"):
             self.launch(fail="SSE_KEEP_ALIVE_INTERVAL", SSE_KEEP_ALIVE_INTERVAL=value)
 

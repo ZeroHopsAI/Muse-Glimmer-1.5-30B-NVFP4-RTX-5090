@@ -8,10 +8,12 @@ GPU="${GPU_UUID:-${GPU:-0}}"
 BIND_ADDRESS="${BIND_ADDRESS:-127.0.0.1}"
 SSE_KEEP_ALIVE_INTERVAL="${SSE_KEEP_ALIVE_INTERVAL:-15}"
 PREFIX_CACHE_RETENTION_INTERVAL="${PREFIX_CACHE_RETENTION_INTERVAL:-0}"
+PROMPT_TOKEN_CACHE="${PROMPT_TOKEN_CACHE:-1}"
 die() { echo "[muse-glimmer] $*" >&2; exit 1; }
 
 [[ "$GPU" != *,* ]] || die "Serve on exactly one GPU"
 [[ "$SSE_KEEP_ALIVE_INTERVAL" =~ ^[0-9]+$ ]] || die "SSE_KEEP_ALIVE_INTERVAL must be a non-negative integer in seconds"
+[[ "$PROMPT_TOKEN_CACHE" =~ ^[01]$ ]] || die "PROMPT_TOKEN_CACHE must be 0 or 1"
 [[ "$PREFIX_CACHE_RETENTION_INTERVAL" =~ ^[0-9]+$ ]] || die "PREFIX_CACHE_RETENTION_INTERVAL must be a non-negative integer in tokens"
 [[ -f "$MODEL_DIR/.installed-revision" && "$(cat "$MODEL_DIR/.installed-revision")" == "$MODEL_REVISION" ]] \
   || die "Run $SCRIPT_DIR/install.sh first (missing model $MODEL_REPO@$MODEL_REVISION)"
@@ -114,4 +116,5 @@ exec docker run --rm --name "muse-glimmer-1.5-$PORT-$$" \
   -e VLLM_KV_CACHE_LAYOUT="$KV_CACHE_LAYOUT" \
   -e TRITON_CACHE_DIR=/root/.cache/triton \
   -e CUDA_CACHE_PATH=/root/.cache/nv-compute -e CUDA_CACHE_MAXSIZE=4294967296 \
+  -e VLLM_MUSE_PROMPT_TOKEN_CACHE="$PROMPT_TOKEN_CACHE" \
   "$IMAGE" "${ARGS[@]}"
