@@ -8,6 +8,7 @@ COPY patch_muse_fusions.py /tmp/patch_muse_fusions.py
 COPY muse_scheduler.py /tmp/muse_scheduler.py
 COPY patch_muse_token_cache.py /tmp/patch_muse_token_cache.py
 COPY muse_token_cache.py /tmp/muse_token_cache.py
+COPY patch_nvfp4_split_kv.py /tmp/patch_nvfp4_split_kv.py
 RUN set -eux; \
     SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
     patch -d "${SITE_PACKAGES}" -p1 --forward < /tmp/pr75696_muse_glimmer_1_5.patch; \
@@ -18,6 +19,7 @@ RUN set -eux; \
     mv /tmp/muse_scheduler.py "${SITE_PACKAGES}/vllm/v1/core/sched/"; \
     mv /tmp/muse_token_cache.py "${SITE_PACKAGES}/vllm/renderers/"; \
     python3 -I /tmp/patch_muse_token_cache.py; \
+    python3 -I /tmp/patch_nvfp4_split_kv.py; \
     python3 -m py_compile \
       "${SITE_PACKAGES}/vllm/model_executor/models/muse_glimmer.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/qwen3_dflash.py" \
@@ -30,5 +32,7 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/entrypoints/anthropic/serving.py" \
       "${SITE_PACKAGES}/vllm/entrypoints/anthropic/api_router.py" \
       "${SITE_PACKAGES}/vllm/entrypoints/openai/chat_completion/serving.py" \
+      "${SITE_PACKAGES}/vllm/v1/attention/backends/flashinfer.py" \
+      "${SITE_PACKAGES}/flashinfer/prefill.py" \
       "${SITE_PACKAGES}/flashinfer/xqa.py"; \
     rm -f /tmp/pr75696_muse_glimmer_1_5.patch /tmp/patch_*.py

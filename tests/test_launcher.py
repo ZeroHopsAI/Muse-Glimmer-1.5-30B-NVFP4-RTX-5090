@@ -59,6 +59,7 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("CUDA_CACHE_PATH=/root/.cache/nv-compute", args)
         self.assertIn("CUDA_CACHE_MAXSIZE=4294967296", args)
         self.assertIn("VLLM_MUSE_PROMPT_TOKEN_CACHE=1", args)
+        self.assertIn("VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS=0", args)
         self.assertEqual(sum(v.endswith(":ro") for v in args), 2)
         for flag, value in [("--sse-keep-alive-interval", "15"), ("--kv-cache-dtype", "nvfp4"),
                             ("--kv-cache-dtype-skip-layers", "sliding_window"),
@@ -83,6 +84,9 @@ class LauncherTests(unittest.TestCase):
         self.launch(fail="PREFILL_YIELD", PREFILL_YIELD="typo")
         self.assertIn("VLLM_MUSE_PROMPT_TOKEN_CACHE=0", self.launch(PROMPT_TOKEN_CACHE="0"))
         self.launch(fail="PROMPT_TOKEN_CACHE", PROMPT_TOKEN_CACHE="yes")
+        self.assertIn("VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS=8192", self.launch(NVFP4_SPLIT_KV_MIN_TOKENS="8192"))
+        for value in ("-1", "08", "1e4", "on"):
+            self.launch(fail="NVFP4_SPLIT_KV_MIN_TOKENS", NVFP4_SPLIT_KV_MIN_TOKENS=value)
         for value in ("0.1", "-1", "nan"):
             self.launch(fail="SSE_KEEP_ALIVE_INTERVAL", SSE_KEEP_ALIVE_INTERVAL=value)
 
