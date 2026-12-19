@@ -13,6 +13,8 @@
    stay inline instead of invalidating the conversation prefix cache.
 5. Apply the server's SSE keep-alive interval to streaming /v1/messages.
 6. Include prompt token details in continuous usage for chat echo chunks.
+7. Decode only the current assistant turn in the Glimmer parser's
+   is_reasoning_end instead of the whole prompt on every call.
 """
 from pathlib import Path
 
@@ -61,6 +63,75 @@ new_cnt = """    def count_reasoning_tokens(self, token_ids: Sequence[int]) -> i
         \"\"\"Count reasoning-body tokens, excluding header and marker tokens.\"\"\""""
 assert txt.count(old_cnt) == 1, f"Expected 1 old_cnt anchor in {mp}"
 txt = txt.replace(old_cnt, new_cnt, 1)
+
+old_helper = """def _muse_messages(text: str)"""
+new_helper = """def _last_index(ids: Sequence[int], value: int) -> int:
+    end = len(ids)
+    while end > 0:
+        begin = max(0, end - 4096)
+        part = list(ids[begin:end])
+        if value in part:
+            return end - 1 - part[::-1].index(value)
+        end = begin
+    return -1
+
+
+def _muse_messages(text: str)"""
+assert txt.count(old_helper) == 1, f"Expected 1 old_helper anchor in {mp}"
+txt = txt.replace(old_helper, new_helper, 1)
+
+old_init = """        self._marker_ids: tuple[int | None, set[int]] | None = None
+"""
+new_init = """        self._marker_ids: tuple[int | None, set[int]] | None = None
+        self._turn_start: tuple[int | None] | None = None
+
+    def _turn_start_id(self) -> int | None:
+        if self._turn_start is None:
+            tokenizer = self.model_tokenizer
+            backend = getattr(tokenizer, "backend_tokenizer", None)
+            start = tokenizer.convert_tokens_to_ids("<|start|>")
+            exact = (
+                type(getattr(backend, "decoder", None)).__name__ == "ByteLevel"
+                and isinstance(start, int)
+                and tokenizer.decode([start]) == "<|start|>"
+            )
+            self._turn_start = (start if exact else None,)
+        return self._turn_start[0]
+
+    def _turn_text(self, input_ids: Sequence[int]) -> str:
+        # Glimmer reads only the text after the last assistant opener, and a
+        # ByteLevel decoder joins token bytes, so the tail decodes on its own.
+        start_id = self._turn_start_id() if self._glimmer_compat else None
+        if start_id is not None:
+            start = _last_index(input_ids, start_id)
+            if start >= 0:
+                text = self.model_tokenizer.decode(list(input_ids[start:]))
+                if _ASSISTANT_TURN_OPEN in text:
+                    return text
+        if not isinstance(input_ids, list):
+            input_ids = list(input_ids)
+        return self.model_tokenizer.decode(input_ids)
+"""
+assert txt.count(old_init) == 1, f"Expected 1 old_init anchor in {mp}"
+txt = txt.replace(old_init, new_init, 1)
+
+old_decode = """        try:
+            text = self.model_tokenizer.decode(input_ids)
+        except Exception:
+            return False
+        remainder = self._tool_channel_remainder(text)"""
+new_decode = """        try:
+            text = self._turn_text(input_ids)
+        except Exception:
+            return False
+        remainder = self._tool_channel_remainder(text)"""
+assert txt.count(old_decode) == 1, f"Expected 1 old_decode anchor in {mp}"
+txt = txt.replace(old_decode, new_decode, 1)
+
+old_streaming = """        return self.is_reasoning_end(list(input_ids))"""
+new_streaming = """        return self.is_reasoning_end(input_ids)"""
+assert txt.count(old_streaming) == 1, f"Expected 1 old_streaming anchor in {mp}"
+txt = txt.replace(old_streaming, new_streaming, 1)
 
 mp.write_text(txt)
 print(f"Patched {mp}")
