@@ -11,6 +11,8 @@
 4. Strip HF `{% generation %}` / `{% endgeneration %}` tags inside
    Anthropic's _detect_merge_inline_system probe so inline system messages
    stay inline instead of invalidating the conversation prefix cache.
+5. Apply the server's SSE keep-alive interval to streaming /v1/messages.
+6. Include prompt token details in continuous usage for chat echo chunks.
 """
 from pathlib import Path
 
@@ -97,3 +99,48 @@ assert atxt.count(old_probe) == 1, f"Expected 1 old_probe anchor in {ap}"
 atxt = atxt.replace(old_probe, new_probe, 1)
 ap.write_text(atxt)
 print(f"Patched {ap}")
+
+# 5. Wrap the final Anthropic SSE stream, after event conversion.
+ar = root / "entrypoints/anthropic/api_router.py"
+artxt = ar.read_text()
+old_import = "from vllm.logger import init_logger"
+new_import = """from vllm.entrypoints.serve.utils.sse_keep_alive import with_sse_keep_alive
+from vllm.logger import init_logger"""
+assert artxt.count(old_import) == 1, f"Expected 1 old_import anchor in {ar}"
+artxt = artxt.replace(old_import, new_import, 1)
+
+old_stream = '    return StreamingResponse(content=generator, media_type="text/event-stream")'
+new_stream = """    args = getattr(raw_request.app.state, "args", None)
+    keep_alive_interval = getattr(args, "sse_keep_alive_interval", 0)
+    return StreamingResponse(
+        content=with_sse_keep_alive(generator, float(keep_alive_interval)),
+        media_type="text/event-stream",
+    )"""
+assert artxt.count(old_stream) == 1, f"Expected 1 old_stream anchor in {ar}"
+ar.write_text(artxt.replace(old_stream, new_stream, 1))
+print(f"Patched {ar}")
+
+# 6. Match role and final usage details on echoed chat content.
+cp = root / "entrypoints/openai/chat_completion/serving.py"
+ctxt = cp.read_text()
+echo_usage = """                                            _make_completion_tokens_details(0)
+                                            if self._include_reasoning_tokens_details
+                                            else None
+                                        ),
+                                    )"""
+echo_yield = """
+
+                                yield chunk"""
+old_echo = echo_usage + echo_yield
+new_echo = echo_usage + """
+                                    details = _make_prompt_tokens_details(
+                                        self.enable_prompt_tokens_details,
+                                        num_cached_tokens,
+                                        num_cache_creation_tokens,
+                                        mm_token_counts,
+                                    )
+                                    if details is not None:
+                                        chunk.usage.prompt_tokens_details = details""" + echo_yield
+assert ctxt.count(old_echo) == 1, f"Expected 1 old_echo anchor in {cp}"
+cp.write_text(ctxt.replace(old_echo, new_echo, 1))
+print(f"Patched {cp}")
