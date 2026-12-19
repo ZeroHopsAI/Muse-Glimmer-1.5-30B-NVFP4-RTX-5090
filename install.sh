@@ -20,6 +20,8 @@ fetch "$MODEL_REPO" "$MODEL_REVISION" "$MODEL_DIR"
 fetch "$DRAFT_REPO" "$DRAFT_REVISION" "$DRAFT_DIR"
 
 docker build --pull=false --build-arg BASE_IMAGE="$BASE_IMAGE" \
-  --label "muse-glimmer.base-image=$BASE_IMAGE" -t "$IMAGE" "$SCRIPT_DIR/image"
+  --label "muse-glimmer.base-image=$BASE_IMAGE" \
+  --label "muse-glimmer.recipe-version=$RECIPE_VERSION" \
+  -t "$IMAGE" "$SCRIPT_DIR/image"
 docker volume create "$CACHE_VOLUME" >/dev/null
-echo "[muse-glimmer] installed $MODEL_REPO@$MODEL_REVISION + $DRAFT_REPO@$DRAFT_REVISION and built $IMAGE"
+echo "[muse-glimmer] installed $MODEL_REPO@$MODEL_REVISION + $DRAFT_REPO@$DRAFT_REVISION and built $IMAGE (recipe v$RECIPE_VERSION)"

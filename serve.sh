@@ -13,6 +13,8 @@ die() { echo "[muse-glimmer] $*" >&2; exit 1; }
   || die "Run $SCRIPT_DIR/install.sh first (missing model $MODEL_REPO@$MODEL_REVISION)"
 [[ "$(docker image inspect -f '{{index .Config.Labels "muse-glimmer.base-image"}}' "$IMAGE" 2>/dev/null)" == "$BASE_IMAGE" ]] \
   || die "Image $IMAGE is missing or not built from the pinned base; run $SCRIPT_DIR/install.sh"
+[[ "$(docker image inspect -f '{{index .Config.Labels "muse-glimmer.recipe-version"}}' "$IMAGE" 2>/dev/null)" == "$RECIPE_VERSION" ]] \
+  || die "Image $IMAGE is outdated (expected recipe v$RECIPE_VERSION); run $SCRIPT_DIR/install.sh"
 
 # Clean up any orphaned container for this port whose docker client died.
 while read -r NAME CLIENT_PID; do
@@ -31,19 +33,39 @@ for ((ATTEMPT=0; ATTEMPT<=30; ATTEMPT++)); do
   sleep 1
 done
 
+KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-nvfp4}"
+KV_CACHE_SKIP_LAYERS="${KV_CACHE_SKIP_LAYERS:-sliding_window}"
+KV_CACHE_LAYOUT="${KV_CACHE_LAYOUT:-BLNHC}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+TEXT_ONLY="${TEXT_ONLY:-0}"
+SKIP_MM_PROFILING="${SKIP_MM_PROFILING:-1}"
+
 ARGS=(/models/Muse-Glimmer-1.5-30B-NVFP4
   --served-model-name "$SERVED_MODEL_ID"
   --host 0.0.0.0 --port 8000 --tensor-parallel-size 1
   --max-model-len "${MAX_MODEL_LEN:-1048576}"
   --max-num-seqs "${MAX_NUM_SEQS:-4}"
+  --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS"
   --gpu-memory-utilization "${GPU_UTIL:-0.95}"
-  --kv-cache-dtype "${KV_CACHE_DTYPE:-nvfp4_swa_fp8}"
-  --limit-mm-per-prompt "${LIMIT_MM_PER_PROMPT:-{\"image\":4,\"video\":0}}"
+  --kv-cache-dtype "$KV_CACHE_DTYPE"
   --reasoning-parser muse_glimmer
   --enable-auto-tool-choice
   --tool-call-parser muse_glimmer
   --enable-per-request-metrics
   --enable-prompt-tokens-details)
+
+if [[ -n "$KV_CACHE_SKIP_LAYERS" ]]; then
+  ARGS+=(--kv-cache-dtype-skip-layers "$KV_CACHE_SKIP_LAYERS")
+fi
+
+if [[ "$TEXT_ONLY" == "1" ]]; then
+  ARGS+=(--language-model-only)
+else
+  ARGS+=(--limit-mm-per-prompt "${LIMIT_MM_PER_PROMPT:-{\"image\":4,\"video\":0}}")
+  if [[ "$SKIP_MM_PROFILING" == "1" ]]; then
+    ARGS+=(--skip-mm-profiling)
+  fi
+fi
 
 DOCKER_VOLUMES=(
   -v "$MODEL_DIR:/models/Muse-Glimmer-1.5-30B-NVFP4:ro"
@@ -51,13 +73,16 @@ DOCKER_VOLUMES=(
 )
 
 DFLASH_TOKENS="${DFLASH_TOKENS:-15}"
+DFLASH_SAMPLE_METHOD="${DFLASH_SAMPLE_METHOD:-probabilistic}"
+DFLASH_TEMP_SCALE="${DFLASH_TEMP_SCALE:-1.0}"
+DFLASH_REJECTION_METHOD="${DFLASH_REJECTION_METHOD:-block}"
 [[ "$DFLASH_TOKENS" =~ ^[0-9]+$ ]] || die "DFLASH_TOKENS must be a non-negative integer"
 if (( DFLASH_TOKENS > 0 )); then
   [[ -f "$DRAFT_DIR/.installed-revision" && "$(cat "$DRAFT_DIR/.installed-revision")" == "$DRAFT_REVISION" ]] \
     || die "Run $SCRIPT_DIR/install.sh first (missing drafter $DRAFT_REPO@$DRAFT_REVISION)"
   DOCKER_VOLUMES+=(-v "$DRAFT_DIR:/models/Muse-Glimmer-1.5-30B-NVFP4-assistant:ro")
   ARGS+=(
-    --speculative-config "{\"method\":\"dflash\",\"model\":\"/models/Muse-Glimmer-1.5-30B-NVFP4-assistant\",\"num_speculative_tokens\":$DFLASH_TOKENS}"
+    --speculative-config "{\"method\":\"dflash\",\"model\":\"/models/Muse-Glimmer-1.5-30B-NVFP4-assistant\",\"num_speculative_tokens\":$DFLASH_TOKENS,\"draft_sample_method\":\"$DFLASH_SAMPLE_METHOD\",\"draft_temperature_scale\":$DFLASH_TEMP_SCALE,\"rejection_sample_method\":\"$DFLASH_REJECTION_METHOD\"}"
     --per-request-spec-decode-metrics summary
   )
 fi
@@ -68,5 +93,6 @@ exec docker run --rm --name "muse-glimmer-1.5-$PORT-$$" \
   "${DOCKER_VOLUMES[@]}" \
   -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 \
   -e VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=0 \
+  -e VLLM_KV_CACHE_LAYOUT="$KV_CACHE_LAYOUT" \
   -e TRITON_CACHE_DIR=/root/.cache/triton \
   "$IMAGE" "${ARGS[@]}"
