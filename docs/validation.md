@@ -192,3 +192,19 @@ docker run --rm --network none -e NVIDIA_VISIBLE_DEVICES=void \
 
 The tokenizer mount lets the prompt token cache and reasoning parser tests
 compare against the installed Muse tokenizer. Without it they are skipped.
+
+## Test the SM120 native NVFP4 prefill kernel on GPU
+
+```bash
+source ./config.sh
+docker run --rm --gpus "device=${GPU:-0}" --network none \
+  -v "$PWD:/repo:ro" -w /repo --entrypoint python3 "$IMAGE" \
+  -B -m pytest -p no:cacheprovider tests/test_sm120_nvfp4_prefill.py -v
+```
+
+This checks the compiled `/usr/local/lib/libmuse_sm120_nvfp4_prefill.so` kernel
+against an FP32 reference across `NVFP4_NATIVE_PREFILL=2` and `1`, mixed
+decode+prefill `kv_indptr` offsets, non-contiguous `Q`/`O` strides, HND layout,
+and split-KV merges. To compare server modes end to end, run `quality_gate.py`
+and `benchmark.py --cases recall-32768 recall-105000 recall-262144` with
+`NVFP4_NATIVE_PREFILL=2` (default), `1`, and `0` (stock FlashInfer FA2).

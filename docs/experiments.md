@@ -454,3 +454,100 @@ cache. The image keeps the upstream grid order.
   throughput rose from 866 to 974 tok/s. Python edits fell from 1,034 to
   1,004 and JSONL fell from 1,013 to 971. A 24-token match also failed
   to improve both coding cases. These experiments stayed outside the image.
+
+## Native SM120 NVFP4 prefill
+
+Above roughly 100K tokens, cold prefill becomes dominated by the 13 global
+attention layers. Stock FlashInfer FA2 unpacks the paged NVFP4 KV cache back to
+BF16 and computes `Q·Kᵀ` and `P·V` on SM120's half-rate BF16/FP32-accum Tensor
+Cores, peaking near 259 TFLOPS and sustaining 214–219 TFLOPS at 32K–262K tokens.
+On the same RTX 5090, native `mxf4nvf4` FP4 Tensor Cores peak at 2,038 TFLOPS
+(`7.9×`) and `FP8→FP16` Tensor Cores peak at 1,025 TFLOPS (`4.0×`).
+
+We added a standalone SM120 CUDA kernel
+([`image/sm120_nvfp4_prefill.cu`](../image/sm120_nvfp4_prefill.cu)) wired into
+vLLM's FlashInfer backend for global causal BF16-query / NVFP4-KV prefill layers.
+All 39 sliding-window layers stay on stock exact BF16 attention, and uniform
+DFlash-2 decode verification stays on CUDA-graphed FlashInfer decode.
+
+### Kernel design
+
+- **`Q·Kᵀ` on native `mxf4nvf4` Tensor Cores (`m16n8k64 -> FP32`):** Reads the
+  packed NVFP4 `K` cache and its per-16 E4M3 scales directly without dequantizing
+  `K`. In mode `2` (default), `Q` is encoded as a 2-term residual NVFP4 sum
+  `Q ≈ Q_hi + Q_lo` so `Q·Kᵀ` runs two FP4 MMAs per KV tile, cutting attention
+  error ~3.5× below FP8 attention (`CosSim ~0.9995` vs FP32 on Muse-shaped
+  random keys, `0.99978` on single-key needle retrieval). Mode `1` uses a single
+  NVFP4 pass on `Q`.
+- **`P·V` on `FP8→FP16` Tensor Cores (`m16n8k32 -> FP16` inner, FP32 outer):**
+  Uses overflow-proof per-row `P` scaling (`min(256, 128 / max(row_sum, 1e-6))`),
+  zero-SMEM register `P` via bijective token permutation, and 48 KB shared memory
+  per CTA (2 CTAs/SM, 128 registers/thread).
+- **Built-in split-KV:** Automatically splits KV across SMs with an FP32 LSE
+  merge when `total_q_tiles * num_kv_heads < sm_count` and `max_kv_len >= 1024`,
+  handling short follow-up tails on deep prefixes without external split flags.
+
+### Single global-layer throughput (`head_dim=128`, 32Q/2KV heads)
+
+| Shape | Stock FA2 (`0`) | 2-Pass (`2`, default) | 1-Pass (`1`, fast) |
+| --- | ---: | ---: | ---: |
+| `Q=4032, KV=32,768` | 9.48 ms (214 TF) | **4.73 ms** (430 TF, **2.00×**) | **4.04–4.20 ms** (483–502 TF, **2.26–2.35×**) |
+| `Q=4032, KV=131,072` | 39.03 ms (218 TF) | **19.44 ms** (439 TF, **2.01×**) | **16.57–17.05 ms** (500–515 TF, **2.29–2.37×**) |
+| `Q=4032, KV=262,144` | 78.43 ms (219 TF) | **39.27 ms** (438 TF, **2.00×**) | **34.29–34.80 ms** (494–501 TF, **2.25–2.30×**) |
+| `Q=36, KV=262,144` (tail) | 16.54 ms unsplit / 0.81 ms split | **0.427 ms** (**38.7×** unsplit) | **0.354–0.380 ms** (**43.5–46.8×** unsplit) |
+
+### End-to-end 52-layer prefill, warm follow-up, and 1M recall
+
+Measured with `scripts/benchmark.py --cases recall-N` (`4,032`-token chunks,
+3-needle exact vault-code verification; every run returned 3/3 exact codes):
+
+| Context | Stock FA2 (`0`) | 2-Pass (`2`, default) | 1-Pass (`1`, fast) |
+| --- | ---: | ---: | ---: |
+| **32K** (`32,768` tok) cold TTFT | 3.28 s (9,983 tok/s) | **3.03 s** (10,829 tok/s, **1.08×**) | **3.02 s** (10,865 tok/s, **1.09×**) |
+| **105K** (`105,000` tok) cold TTFT | 14.28 s (7,355 tok/s) | **11.56 s** (9,079 tok/s, **1.23×**) | **11.35 s** (9,250 tok/s, **1.26×**) |
+| **262K** (`262,144` tok) cold TTFT | 56.06 s (4,677 tok/s) | **39.08 s** (6,707 tok/s, **1.43×**) | **37.49 s** (6,992 tok/s, **1.50×**) |
+| **262K** warm follow-up wall (mean of 2) | 692 ms | **415 ms** (**1.67×**) | **439 ms** (**1.58×**) |
+| **1M** (`1,047,936` tok) cold TTFT / wall | 630.2 s / 630.9 s (1,663 tok/s) | **357.1 s / 357.9 s** (2,935 tok/s, **1.76×**) | **329.1 s / 329.8 s** (3,185 tok/s, **1.92×**) |
+
+At 32K and below, prefill is dominated by the dense 25.2B-active MLP/linear
+projections (~85% of step time), so attention speedups move total latency by
+~8–9%. Above 100K, quadratic global attention dominates and end-to-end throughput
+scales up toward the 2.0×–2.3× kernel speedup.
+
+### Precision and 330-problem hard-reasoning audit
+
+All three modes (`0`, `2`, `1`) were compared on the exact same container image
+(`T=0`, native `reasoning_effort="xhigh"`, `DFLASH_TOKENS=15`). In addition to
+the standard contract gate and teacher-forced prefill perplexity over 38,572
+tokens of repository prose and code (`echo=True`), we ran a paired 9-suite audit
+covering 260 standard reasoning/tool problems plus 70 pure global-attention
+long-context problems placed 14K–28K tokens before the question (strictly beyond
+the 2,048-token sliding window so the 39 BF16 SWA layers cannot see the target):
+
+| Check | Stock FA2 (`0`) | 2-Pass (`2`, default) | 1-Pass (`1`, fast) |
+| --- | :---: | :---: | :---: |
+| `quality_gate.py --serial --cold --anthropic` | PASS (0 issues) | **PASS (0 issues)** | **PASS (0 issues)** |
+| 38.5K prefill PPL (overall / deep `>2K`, `n=30,380`) | ref (`3.4429` / `3.0215`) | **`+0.17%` / `+0.22%`** | `+0.43%` / `+0.55%` |
+| 1,350-step `logits` (`KL` / top-1 / bounded `dPPL`) | ref | `0.0204` / `94.9%` / **`-0.16%`** | `0.0216` / `95.5%` / `+0.57%` |
+| **BFCL** (30 multi-turn tool + strict JSON schema) | **30 / 30** | **30 / 30** | 29 / 30 (`-1`: enum miss) |
+| **CRUXEval-O** (100 Python execution trace, `2K` cap) | **99 / 100** | **99 / 100** | 98 / 100 (`-1`: 1 char typo) |
+| **MATH-500 L4–L5** (100, `8K` cap, strict / verified) | 88 / **100** | 86 / **99** (`0` wrong, `1` len-cap) | 87 / **100** |
+| **AIME 2024** (30 Olympiad, `16K` cap) | **28 / 30** | **28 / 30** (identical misses) | **28 / 30** |
+| **Long-VT 28K** (20 × 5-hop chains, `avg 27.6K` tok) | **20 / 20** | **20 / 20** | **20 / 20** |
+| **Long-CRUX 14K** (30 × Python trace, `avg 14.4K` tok) | 29 / 30 (`1` wrong) | **29 / 30** (`0` wrong, `1` len-cap) | **30 / 30** |
+| **Long-MATH 14K** (20 × L4–L5, `avg 14.4K` tok, strict / verified) | 17 / **20** | 17 / **20** | 17 / **20** |
+| **Total wrong answers across all 330 problems** | 2 | **1** | 3 |
+| **Total length-capped across all 330 problems** | 2 | 4 | 2 |
+
+Every non-truncated `MATH-500` and `Long-MATH` miss under the strict string
+grader on all three modes was a LaTeX spacing or notation variant (such as
+`(0,9)\cup(9,36)` vs `(0,9) \cup (9,36)` or `11\sqrt{2}` vs `11\sqrt2`).
+Completion token medians on `2-Pass` were flat or shorter than stock FA2
+(`MATH-500` median 1,035 vs 1,125; `AIME` mean 4,887 vs 5,181; `Long-MATH 14K`
+mean 1,294 vs 1,566).
+
+`serve.sh` defaults to `NVFP4_NATIVE_PREFILL=2`, capturing ~88% of `1-Pass`'s
+end-to-end speedup with 2.5× lower prefill PPL drift and zero extra wrong
+answers across all 330 problems. Use `NVFP4_NATIVE_PREFILL=1` for maximum
+cold-prefill speed when slight schema/perplexity drift is acceptable, or
+`NVFP4_NATIVE_PREFILL=0` to revert to stock FlashInfer FA2 BF16 prefill.

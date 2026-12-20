@@ -23,7 +23,7 @@ SM120 speed, KV-cache, and API patches ([`image/`](image/)) on top of the pinned
 | Context & KV cache | **1,048,576** max context, **1,876,428** GPU KV tokens (`8.08 GiB` committed after warmup), NVFP4 global + BF16 SWA/drafter (`BLNHC`, 64-token prefix blocks) |
 | Single-stream decode (`C=1`, `T=1.0`) | **161 tok/s** prose, **341–376 tok/s** reasoning (up to **433 tok/s**), **256–296 tok/s** code (`14.1–14.6 ms/step`) |
 | Single-stream decode (`C=1`, `T=0`) | **169 tok/s** prose, **387 tok/s** reasoning, **220–240 tok/s** code (`14.1 ms/step`) |
-| Cold prefill | **11.6K tok/s** at 1K (`0.11 s`), **9.5K tok/s** at 32K (`3.78 s`), **5.9K tok/s** at 149K (`25.4 s`), **3.5K tok/s** at 346K (`98.0 s`) |
+| Cold prefill (`NVFP4_NATIVE_PREFILL=2`) | **10.8K tok/s** at 32K (`3.03 s`), **9.1K tok/s** at 105K (`11.56 s`), **6.7K tok/s** at 262K (`39.08 s`), **2.9K tok/s** at 1M (`357.1 s`) |
 | Concurrency | 4 scheduler slots; **818–878 tok/s** aggregate decode (**246 tok/s** per stream at `C=4`, `17.4 ms/step`) |
 | Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), tool calls, `json_schema`, prefix caching, image vision (up to 4 images/prompt) |
 | Startup & VRAM | ~38 s warm-cache start (~4 min first run); **30,792 / 32,607 MiB** peak VRAM |
@@ -77,7 +77,8 @@ Override via environment variables before calling `serve.sh` or `start.sh`:
 | `MAX_NUM_SEQS` | `4` | Maximum concurrent sequences |
 | `MAX_NUM_BATCHED_TOKENS` | `4032` | Prompt tokens per prefill step. 4,032 fills the global-attention kernel's passes on 170 SMs; 4,096 adds a nearly empty pass ([measurements](docs/experiments.md#prefill-chunk-size)) |
 | `PROMPT_TOKEN_CACHE` | `1` | Reuse token IDs of the unchanged part of long prompts across requests. `0` tokenizes every prompt in full ([measurements](docs/experiments.md#follow-up-turns-on-long-prompts)) |
-| `NVFP4_SPLIT_KV_MIN_TOKENS` | `0` | Set to `8192` to split the global KV range for short prompt tails on contexts of at least that many tokens. Cuts follow-up TTFT about 5x at 262K. Outputs differ from the default at BF16 rounding ([measurements](docs/experiments.md#short-tails-on-deep-context)) |
+| `NVFP4_NATIVE_PREFILL` | `2` | Global-layer NVFP4 prefill kernel on SM120. `2` (default): 2-pass residual NVFP4 `Q·Kᵀ` + FP8→FP16 `P·V` with built-in split-KV (1.43× faster 262K cold prefill, 1.76× at 1M, effectively lossless). `1`: 1-pass NVFP4 `Q` (fastest: 1.50× at 262K, 1.92× at 1M, slight PPL/schema drift). `0`: stock FlashInfer FA2 BF16 dequantization path ([measurements](docs/experiments.md#native-sm120-nvfp4-prefill)) |
+| `NVFP4_SPLIT_KV_MIN_TOKENS` | `0` | Only applies when `NVFP4_NATIVE_PREFILL=0`. Set to `8192` to enable FlashInfer split-KV for short prompt tails on contexts of at least that many tokens. Cuts follow-up TTFT about 5x at 262K; outputs differ from unsplit at BF16 rounding ([measurements](docs/experiments.md#short-tails-on-deep-context)) |
 | `PREFILL_YIELD` | `off` | Set to `short` to let waiting requests and ongoing replies make progress during long prefills |
 | `PREFIX_CACHE_RETENTION_INTERVAL` | `0` | Save sliding-window cache checkpoints every N prompt tokens for edits. Use multiples of 64 with this recipe |
 | `SSE_KEEP_ALIVE_INTERVAL` | `15` | Seconds of silence before a streaming keep-alive comment on OpenAI chat and Anthropic Messages (`0` disables) |
@@ -101,6 +102,36 @@ For repeated edits to a long document, try `PREFIX_CACHE_RETENTION_INTERVAL=8192
 Changing a lookup code 90% through a 105K-token prompt took **3.31 s** on
 median, down from **15.62 s**. Checkpoints use cache space that could otherwise
 hold other sessions. Ordinary appends already reuse the prefix with the default.
+
+### Global-layer prefill modes (`NVFP4_NATIVE_PREFILL`)
+
+Stock FlashInfer FA2 dequantizes the NVFP4 global KV cache to BF16 and runs on
+SM120's half-rate BF16/FP32-accum Tensor Cores (~219 TFLOPS). This recipe adds a
+custom SM120 paged causal prefill kernel ([`image/sm120_nvfp4_prefill.cu`](image/sm120_nvfp4_prefill.cu))
+for the 13 global attention layers while leaving all 39 sliding-window layers in
+exact BF16:
+
+- **`NVFP4_NATIVE_PREFILL=2` (default):** Quantizes `Q` as a 2-term residual
+  NVFP4 sum (`Q ≈ Q_hi + Q_lo`) directly against the packed NVFP4 `K` cache on
+  SM120 `mxf4nvf4` Tensor Cores, runs `P·V` on `FP8→FP16` Tensor Cores with FP32
+  outer accumulation, and splits KV automatically on short follow-up tails.
+  Reaches **438 TFLOPS** per global layer (`2.00×` stock FA2), cuts 262K cold
+  TTFT from **56.06 s to 39.08 s** (`1.43×`), 262K warm follow-ups from **692 ms
+  to 415 ms** (`1.67×`), and 1M-token recall from **630.9 s to 357.9 s**
+  (`1.76×`). In a paired 330-problem audit (BFCL, CRUXEval-O, MATH-500 L4–L5,
+  AIME 2024, plus 14K–28K pure global-attention reasoning), it made **1** wrong
+  answer vs **2** on stock FA2, with `+0.17%` prefill PPL (`+0.22%` beyond 2K).
+- **`NVFP4_NATIVE_PREFILL=1` (max speed):** Single-pass NVFP4 `Q` (**498 TFLOPS**
+  per layer, `2.27×`). Cuts 262K cold TTFT to **37.49 s** (`1.50×`) and 1M recall
+  to **329.8 s** (`1.92×`), at `+0.43%` prefill PPL (`+0.55%` beyond 2K) and
+  minor accuracy drift on tight schema/character tasks (`29/30` BFCL, `98/100`
+  CRUXEval-O vs `30/30` and `99/100` on modes `2` and `0`).
+- **`NVFP4_NATIVE_PREFILL=0` (stock FA2):** Disables the custom prefill kernel
+  and restores the stock FlashInfer FA2 BF16 dequantization path (and makes
+  `NVFP4_SPLIT_KV_MIN_TOKENS` active again). Use when strict bit-for-bit
+  global-attention parity with stock FA2 is required.
+
+See [the kernel measurements and precision audit](docs/experiments.md#native-sm120-nvfp4-prefill).
 
 ## API notes
 
