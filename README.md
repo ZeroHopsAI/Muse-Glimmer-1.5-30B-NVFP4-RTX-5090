@@ -25,7 +25,7 @@ SM120 speed, KV-cache, and API patches ([`image/`](image/)) on top of the pinned
 | Single-stream decode (`C=1`, `T=0`) | **169 tok/s** prose, **387 tok/s** reasoning, **220–240 tok/s** code (`14.1 ms/step`) |
 | Cold prefill (`NVFP4_NATIVE_PREFILL=2`) | **10.8K tok/s** at 32K (`3.03 s`), **9.1K tok/s** at 105K (`11.56 s`), **6.7K tok/s** at 262K (`39.08 s`), **2.9K tok/s** at 1M (`357.1 s`) |
 | Concurrency | 4 scheduler slots; **818–878 tok/s** aggregate decode (**246 tok/s** per stream at `C=4`, `17.4 ms/step`) |
-| Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), tool calls, `json_schema`, prefix caching, image vision (up to 4 images/prompt) |
+| Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), tool calls, `json_schema`, prefix caching, image vision (up to 4 images/prompt), optional GLP steering (`GLP_STEERING=1`) |
 | Startup & VRAM | ~38 s warm-cache start (~4 min first run); **30,792 / 32,607 MiB** peak VRAM |
 
 ## Requirements
@@ -57,7 +57,7 @@ curl http://127.0.0.1:8032/v1/chat/completions -H 'Content-Type: application/jso
 `systemd`. Weights download to `~/models/meta-models/` unless `MODEL_ROOT`,
 `MODEL_DIR`, or `DRAFT_DIR` is overridden.
 
-Upgrading from recipe v2? Run `./install.sh` to rebuild the image. The installer
+Upgrading from recipe v2 or v3? Run `./install.sh` to rebuild the image. The installer
 reuses the pinned base image when present and verifies all six weight files
 and 12 runtime files.
 See [validation](docs/validation.md) for local
