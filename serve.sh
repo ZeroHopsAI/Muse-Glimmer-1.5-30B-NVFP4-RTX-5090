@@ -10,12 +10,14 @@ SSE_KEEP_ALIVE_INTERVAL="${SSE_KEEP_ALIVE_INTERVAL:-15}"
 PREFIX_CACHE_RETENTION_INTERVAL="${PREFIX_CACHE_RETENTION_INTERVAL:-0}"
 PROMPT_TOKEN_CACHE="${PROMPT_TOKEN_CACHE:-1}"
 NVFP4_SPLIT_KV_MIN_TOKENS="${NVFP4_SPLIT_KV_MIN_TOKENS:-0}"
+NVFP4_NATIVE_PREFILL="${NVFP4_NATIVE_PREFILL:-2}"
 die() { echo "[muse-glimmer] $*" >&2; exit 1; }
 
 [[ "$GPU" != *,* ]] || die "Serve on exactly one GPU"
 [[ "$SSE_KEEP_ALIVE_INTERVAL" =~ ^[0-9]+$ ]] || die "SSE_KEEP_ALIVE_INTERVAL must be a non-negative integer in seconds"
 [[ "$PROMPT_TOKEN_CACHE" =~ ^[01]$ ]] || die "PROMPT_TOKEN_CACHE must be 0 or 1"
 [[ "$NVFP4_SPLIT_KV_MIN_TOKENS" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "NVFP4_SPLIT_KV_MIN_TOKENS must be an integer from 0 to 9999999"
+[[ "$NVFP4_NATIVE_PREFILL" =~ ^[012]$ ]] || die "NVFP4_NATIVE_PREFILL must be 0, 1, or 2"
 [[ "$PREFIX_CACHE_RETENTION_INTERVAL" =~ ^[0-9]+$ ]] || die "PREFIX_CACHE_RETENTION_INTERVAL must be a non-negative integer in tokens"
 [[ -f "$MODEL_DIR/.installed-revision" && "$(cat "$MODEL_DIR/.installed-revision")" == "$MODEL_REVISION" ]] \
   || die "Run $SCRIPT_DIR/install.sh first (missing model $MODEL_REPO@$MODEL_REVISION)"
@@ -120,4 +122,5 @@ exec docker run --rm --name "muse-glimmer-1.5-$PORT-$$" \
   -e CUDA_CACHE_PATH=/root/.cache/nv-compute -e CUDA_CACHE_MAXSIZE=4294967296 \
   -e VLLM_MUSE_PROMPT_TOKEN_CACHE="$PROMPT_TOKEN_CACHE" \
   -e VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS="$NVFP4_SPLIT_KV_MIN_TOKENS" \
+  -e VLLM_MUSE_NVFP4_NATIVE_PREFILL="$NVFP4_NATIVE_PREFILL" \
   "$IMAGE" "${ARGS[@]}"
