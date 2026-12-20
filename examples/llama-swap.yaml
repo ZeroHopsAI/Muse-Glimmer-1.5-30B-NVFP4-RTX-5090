@@ -14,3 +14,27 @@ models:
       out: [text]
       tools: true
       context: 1048576
+
+  # Optional on-the-fly GLP alias on the same single container (zero-second
+  # switching; requires accepting the gated repo agreement and pre-fetching or
+  # passing HF_TOKEN on first start). Replace the entry above with:
+  # muse-glimmer-1.5-30b-nvfp4:
+  #   name: Meta Muse Glimmer 1.5 30B NVFP4 + DFlash2
+  #   cmd: env PORT=${PORT} GLP_STEERING=1 GLP_ALPHA=0.0 /path/to/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/serve.sh
+  #   cmdStop: docker stop -t 30 muse-glimmer-1.5-${PORT}-${PID}
+  #   proxy: http://127.0.0.1:${PORT}
+  #   checkEndpoint: /health
+  #   useModelName: muse-glimmer-1.5-30b-nvfp4
+  #   aliases:
+  #     - muse-glimmer-1.5-30b-nvfp4-glp
+  #   filters:
+  #     setParamsByID:
+  #       muse-glimmer-1.5-30b-nvfp4:
+  #         "vllm_xargs.glp_alpha?": 0.0
+  #       muse-glimmer-1.5-30b-nvfp4-glp:
+  #         "vllm_xargs.glp_alpha?": 0.9
+  #   capabilities:
+  #     in: [text, image]
+  #     out: [text]
+  #     tools: true
+  #     context: 1048576

@@ -11,6 +11,11 @@ PREFIX_CACHE_RETENTION_INTERVAL="${PREFIX_CACHE_RETENTION_INTERVAL:-0}"
 PROMPT_TOKEN_CACHE="${PROMPT_TOKEN_CACHE:-1}"
 NVFP4_SPLIT_KV_MIN_TOKENS="${NVFP4_SPLIT_KV_MIN_TOKENS:-0}"
 NVFP4_NATIVE_PREFILL="${NVFP4_NATIVE_PREFILL:-2}"
+GLP_VECTOR="${GLP_VECTOR:-}"
+GLP_STEERING="${GLP_STEERING:-${GLP_VECTOR:+1}}"
+GLP_STEERING="${GLP_STEERING:-0}"
+GLP_ALPHA="${GLP_ALPHA:-}"
+GLP_LAYERS="${GLP_LAYERS:-}"
 die() { echo "[muse-glimmer] $*" >&2; exit 1; }
 
 [[ "$GPU" != *,* ]] || die "Serve on exactly one GPU"
@@ -18,6 +23,13 @@ die() { echo "[muse-glimmer] $*" >&2; exit 1; }
 [[ "$PROMPT_TOKEN_CACHE" =~ ^[01]$ ]] || die "PROMPT_TOKEN_CACHE must be 0 or 1"
 [[ "$NVFP4_SPLIT_KV_MIN_TOKENS" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "NVFP4_SPLIT_KV_MIN_TOKENS must be an integer from 0 to 9999999"
 [[ "$NVFP4_NATIVE_PREFILL" =~ ^[012]$ ]] || die "NVFP4_NATIVE_PREFILL must be 0, 1, or 2"
+[[ "$GLP_STEERING" =~ ^[01]$ ]] || die "GLP_STEERING must be 0 or 1"
+if [[ -n "$GLP_ALPHA" ]]; then
+  [[ "$GLP_ALPHA" =~ ^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] || die "GLP_ALPHA must be a finite decimal number"
+fi
+if [[ -n "$GLP_LAYERS" ]]; then
+  [[ "$GLP_LAYERS" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || die "GLP_LAYERS must be comma-separated layer IDs or a-b spans"
+fi
 [[ "$PREFIX_CACHE_RETENTION_INTERVAL" =~ ^[0-9]+$ ]] || die "PREFIX_CACHE_RETENTION_INTERVAL must be a non-negative integer in tokens"
 [[ -f "$MODEL_DIR/.installed-revision" && "$(cat "$MODEL_DIR/.installed-revision")" == "$MODEL_REVISION" ]] \
   || die "Run $SCRIPT_DIR/install.sh first (missing model $MODEL_REPO@$MODEL_REVISION)"
@@ -25,6 +37,31 @@ die() { echo "[muse-glimmer] $*" >&2; exit 1; }
   || die "Image $IMAGE is missing or not built from the pinned base; run $SCRIPT_DIR/install.sh"
 [[ "$(docker image inspect -f '{{index .Config.Labels "muse-glimmer.recipe-version"}}' "$IMAGE" 2>/dev/null)" == "$RECIPE_VERSION" ]] \
   || die "Image $IMAGE is outdated (expected recipe v$RECIPE_VERSION); run $SCRIPT_DIR/install.sh"
+
+GLP_VECTOR_PATH=""
+if [[ "$GLP_STEERING" == "1" ]]; then
+  if [[ -n "$GLP_VECTOR" ]]; then
+    [[ -f "$GLP_VECTOR" ]] || die "GLP_VECTOR file not found: $GLP_VECTOR"
+    GLP_VECTOR_PATH="$(cd "$(dirname "$GLP_VECTOR")" && pwd)/$(basename "$GLP_VECTOR")"
+  else
+    GLP_VECTOR_PATH="$GLP_DIR/$GLP_FILENAME"
+    if [[ ! -f "$GLP_DIR/.installed-revision" || "$(cat "$GLP_DIR/.installed-revision")" != "$GLP_REVISION" || ! -f "$GLP_VECTOR_PATH" ]]; then
+      if [[ -z "${HF_TOKEN:-}" && -f "$HOME/.cache/huggingface/token" ]]; then
+        HF_TOKEN="$(tr -d '\r\n' < "$HOME/.cache/huggingface/token")"
+        export HF_TOKEN
+      fi
+      [[ -n "${HF_TOKEN:-}" ]] \
+        || die "GLP_STEERING=1 needs HF_TOKEN to download gated repo $GLP_REPO (accept the Responsible Use Agreement at https://huggingface.co/$GLP_REPO first, or pass GLP_VECTOR=/path/to/file.gguf)"
+      mkdir -p "$GLP_DIR"
+      echo "[muse-glimmer] fetching $GLP_REPO@$GLP_REVISION into $GLP_DIR" >&2
+      docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e HF_TOKEN \
+        -v "$GLP_DIR:/model" -v "$SCRIPT_DIR/scripts/fetch_model.py:/opt/fetch_model.py:ro" \
+        --entrypoint python3 "$IMAGE" -I /opt/fetch_model.py "$GLP_REPO" "$GLP_REVISION" /model >&2
+    fi
+    printf '%s  %s\n' "$GLP_SHA256" "$GLP_VECTOR_PATH" | sha256sum --check --strict >/dev/null \
+      || die "GLP vector checksum mismatch for $GLP_VECTOR_PATH (expected $GLP_SHA256)"
+  fi
+fi
 
 # Clean up any orphaned container for this port whose docker client died.
 while read -r NAME CLIENT_PID; do
@@ -95,6 +132,21 @@ DOCKER_VOLUMES=(
   -v "$MODEL_DIR:/models/Muse-Glimmer-1.5-30B-NVFP4:ro"
   -v "$CACHE_VOLUME:/root/.cache"
 )
+DOCKER_ENV=()
+
+if [[ "$GLP_STEERING" == "1" ]]; then
+  DOCKER_VOLUMES+=(-v "$GLP_VECTOR_PATH:/models/glp.gguf:ro")
+  DOCKER_ENV+=(
+    -e VLLM_CACHE_ROOT=/root/.cache/vllm-glp
+    -e VLLM_MUSE_GLP_PATH=/models/glp.gguf
+  )
+  if [[ -n "$GLP_ALPHA" ]]; then
+    DOCKER_ENV+=(-e VLLM_MUSE_GLP_ALPHA="$GLP_ALPHA")
+  fi
+  if [[ -n "$GLP_LAYERS" ]]; then
+    DOCKER_ENV+=(-e VLLM_MUSE_GLP_LAYERS="$GLP_LAYERS")
+  fi
+fi
 
 DFLASH_TOKENS="${DFLASH_TOKENS:-15}"
 DFLASH_SAMPLE_METHOD="${DFLASH_SAMPLE_METHOD:-probabilistic}"
@@ -123,4 +175,5 @@ exec docker run --rm --name "muse-glimmer-1.5-$PORT-$$" \
   -e VLLM_MUSE_PROMPT_TOKEN_CACHE="$PROMPT_TOKEN_CACHE" \
   -e VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS="$NVFP4_SPLIT_KV_MIN_TOKENS" \
   -e VLLM_MUSE_NVFP4_NATIVE_PREFILL="$NVFP4_NATIVE_PREFILL" \
+  "${DOCKER_ENV[@]}" \
   "$IMAGE" "${ARGS[@]}"

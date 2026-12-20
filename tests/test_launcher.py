@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -28,7 +29,15 @@ class LauncherTests(unittest.TestCase):
                         fi ;;
                     "ps -a") echo "${TEST_CONTAINER:-}" ;;
                     "rm -f") echo "$3" >> "$HOME/removed" ;;
-                    "run --rm") printf '%s\\0' "$@" ;;
+                    "run --rm")
+                        if [[ "$*" == *"/opt/fetch_model.py"* ]]; then
+                            echo "$*" >> "$HOME/fetched"
+                            mkdir -p "$GLP_DIR"
+                            printf '%s' "${TEST_FETCH_PAYLOAD:-}" > "$GLP_DIR/$GLP_FILENAME"
+                            printf '%s\\n' "$GLP_REVISION" > "$GLP_DIR/.installed-revision"
+                        else
+                            printf '%s\\0' "$@"
+                        fi ;;
                     *) exit 2 ;;
                 esac
             """,
@@ -61,6 +70,8 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("VLLM_MUSE_PROMPT_TOKEN_CACHE=1", args)
         self.assertIn("VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS=0", args)
         self.assertIn("VLLM_MUSE_NVFP4_NATIVE_PREFILL=2", args)
+        self.assertFalse(any(a.startswith("VLLM_MUSE_GLP_") for a in args))
+        self.assertFalse(any(a.startswith("VLLM_CACHE_ROOT=") for a in args))
         self.assertEqual(sum(v.endswith(":ro") for v in args), 2)
         for flag, value in [("--sse-keep-alive-interval", "15"), ("--kv-cache-dtype", "nvfp4"),
                             ("--kv-cache-dtype-skip-layers", "sliding_window"),
@@ -126,3 +137,64 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(removed.exists())
         self.launch(TEST_CONTAINER="muse-42 123", TEST_CLIENT="docker run --name muse-420 --rm")
         self.assertEqual(removed.read_text(), "muse-42\n")
+
+    def test_glp_steering_auto_download_and_custom_vector(self):
+        home = Path(self.env["HOME"])
+        # Missing HF_TOKEN fails before docker when vector is not yet installed
+        self.launch(fail="Responsible Use Agreement", GLP_STEERING="1")
+
+        # Auto-download when GLP_STEERING=1 and vector is absent
+        payload = "synthetic-glp-gguf"
+        sha = hashlib.sha256(payload.encode()).hexdigest()
+        sha_stub = home / "sha256sum"
+        sha_stub.write_text(
+            "#!/bin/bash\nset -eu\n"
+            f'read -r expected file; actual=$(/usr/bin/sha256sum "$file" | cut -d" " -f1)\n'
+            f'[[ "$actual" == "{sha}" || "$actual" == "$expected" ]] || exit 1\n'
+        )
+        sha_stub.chmod(0o755)
+
+        args = self.launch(
+            GLP_STEERING="1",
+            HF_TOKEN="hf_test_token",
+            TEST_FETCH_PAYLOAD=payload,
+            GLP_ALPHA="0.9",
+            GLP_LAYERS="4-51",
+        )
+        fetched = home / "fetched"
+        self.assertTrue(fetched.exists())
+        self.assertIn("msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP", fetched.read_text())
+        self.assertIn("VLLM_CACHE_ROOT=/root/.cache/vllm-glp", args)
+        self.assertIn("VLLM_MUSE_GLP_PATH=/models/glp.gguf", args)
+        self.assertIn("VLLM_MUSE_GLP_ALPHA=0.9", args)
+        self.assertIn("VLLM_MUSE_GLP_LAYERS=4-51", args)
+        self.assertEqual(sum(v.endswith(":ro") for v in args), 3)
+
+        # Second launch reuses installed vector with no download
+        fetched.unlink()
+        args2 = self.launch(GLP_STEERING="1")
+        self.assertFalse(fetched.exists())
+        self.assertIn("VLLM_MUSE_GLP_PATH=/models/glp.gguf", args2)
+        self.assertFalse(any(a.startswith("VLLM_MUSE_GLP_ALPHA=") for a in args2))
+
+        # Checksum mismatch rejects tampered vector before launching
+        sha_stub.unlink()
+        self.launch(fail="checksum mismatch", GLP_STEERING="1")
+
+        # Custom GLP_VECTOR implicitly enables steering without downloading
+        custom = home / "custom.gguf"
+        custom.write_bytes(b"GGUF")
+        args_custom = self.launch(GLP_VECTOR=str(custom))
+        self.assertIn(f"{custom}:/models/glp.gguf:ro", args_custom)
+        self.assertIn("VLLM_CACHE_ROOT=/root/.cache/vllm-glp", args_custom)
+        self.assertFalse(fetched.exists())
+
+        # Explicit GLP_STEERING=0 overrides GLP_VECTOR
+        args_off = self.launch(GLP_STEERING="0", GLP_VECTOR=str(custom))
+        self.assertFalse(any(a.startswith("VLLM_MUSE_GLP_") for a in args_off))
+
+        # Invalid GLP options fail before docker
+        self.launch(fail="GLP_STEERING", GLP_STEERING="yes")
+        self.launch(fail="GLP_ALPHA", GLP_STEERING="1", GLP_ALPHA="nan")
+        self.launch(fail="GLP_LAYERS", GLP_STEERING="1", GLP_LAYERS="4..51")
+        self.launch(fail="GLP_VECTOR file not found", GLP_VECTOR=str(home / "missing.gguf"))

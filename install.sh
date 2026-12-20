@@ -21,6 +21,15 @@ fetch() {
 }
 fetch "$MODEL_REPO" "$MODEL_REVISION" "$MODEL_DIR"
 fetch "$DRAFT_REPO" "$DRAFT_REVISION" "$DRAFT_DIR"
+if [[ "${INSTALL_GLP:-0}" == "1" ]]; then
+  if [[ -z "${HF_TOKEN:-}" && -f "$HOME/.cache/huggingface/token" ]]; then
+    HF_TOKEN="$(tr -d '\r\n' < "$HOME/.cache/huggingface/token")"
+    export HF_TOKEN
+  fi
+  mkdir -p "$GLP_DIR"
+  fetch "$GLP_REPO" "$GLP_REVISION" "$GLP_DIR"
+  printf '%s  %s\n' "$GLP_SHA256" "$GLP_DIR/$GLP_FILENAME" | sha256sum --check --strict
+fi
 # Reused snapshots also need a content check before replacing the serving image.
 bash "$SCRIPT_DIR/scripts/verify_weights.sh"
 

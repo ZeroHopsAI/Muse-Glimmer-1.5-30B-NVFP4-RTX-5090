@@ -12,6 +12,8 @@ COPY patch_nvfp4_split_kv.py /tmp/patch_nvfp4_split_kv.py
 COPY sm120_nvfp4_prefill.cu /tmp/sm120_nvfp4_prefill.cu
 COPY muse_sm120_nvfp4_prefill.py /tmp/muse_sm120_nvfp4_prefill.py
 COPY patch_sm120_nvfp4_prefill.py /tmp/patch_sm120_nvfp4_prefill.py
+COPY muse_glp.py /tmp/muse_glp.py
+COPY patch_muse_glp.py /tmp/patch_muse_glp.py
 RUN set -eux; \
     SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
     patch -d "${SITE_PACKAGES}" -p1 --forward < /tmp/pr75696_muse_glimmer_1_5.patch; \
@@ -19,6 +21,8 @@ RUN set -eux; \
     python3 -I /tmp/patch_muse_api.py; \
     python3 -I /tmp/patch_xqa_splits.py; \
     python3 -I /tmp/patch_muse_fusions.py; \
+    mv /tmp/muse_glp.py "${SITE_PACKAGES}/vllm/model_executor/models/"; \
+    python3 -I /tmp/patch_muse_glp.py; \
     mv /tmp/muse_scheduler.py "${SITE_PACKAGES}/vllm/v1/core/sched/"; \
     mv /tmp/muse_token_cache.py "${SITE_PACKAGES}/vllm/renderers/"; \
     python3 -I /tmp/patch_muse_token_cache.py; \
@@ -30,6 +34,9 @@ RUN set -eux; \
     python3 -I /tmp/patch_sm120_nvfp4_prefill.py; \
     python3 -m py_compile \
       "${SITE_PACKAGES}/vllm/model_executor/models/muse_glimmer.py" \
+      "${SITE_PACKAGES}/vllm/model_executor/models/muse_glp.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/model_runner.py" \
+      "${SITE_PACKAGES}/vllm/v1/engine/input_processor.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/qwen3_dflash.py" \
       "${SITE_PACKAGES}/vllm/v1/core/kv_cache_planning.py" \
       "${SITE_PACKAGES}/vllm/v1/core/sched/muse_scheduler.py" \

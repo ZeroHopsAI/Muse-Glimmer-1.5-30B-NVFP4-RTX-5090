@@ -87,8 +87,43 @@ Override via environment variables before calling `serve.sh` or `start.sh`:
 | `DFLASH_TOKENS` | `15` | DFlash-2 draft length (`0` disables speculative decoding) |
 | `LIMIT_MM_PER_PROMPT` | `{"image":4,"video":0}` | Multimodal limits (video disabled by default on 32 GB VRAM) |
 | `TEXT_ONLY` | `0` | Set to `1` to skip the vision tower for pure text workloads |
+| `GLP_STEERING` | `0` | Set to `1` to enable optional post-layer projective steering with [msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP](https://huggingface.co/msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP) (auto-downloads on first use with `HF_TOKEN`) |
+| `GLP_VECTOR` | `""` | Path to a local GLP `.gguf` control vector (implicitly enables `GLP_STEERING=1` unless `GLP_STEERING=0` is set) |
+| `GLP_ALPHA` | *(vector default)* | Optional float override for steering strength (the pinned vector defaults to `0.9`; set `0` for a no-op check) |
+| `GLP_LAYERS` | *(vector default)* | Optional comma-separated layer IDs or `a-b` spans (e.g. `4-51`) |
 
 See [serve.sh](serve.sh) for additional KV, batching, and DFlash-2 overrides.
+
+### Optional GLP activation steering (`GLP_STEERING=1`)
+
+The recipe supports [msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP](https://huggingface.co/msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP)
+(a 1.28 MB weightless GLP v3 control vector over layers 4–51, default `α = 0.90`)
+without modifying the base weights. Steering is **off by default** (`GLP_STEERING=0`),
+adds zero overhead when disabled, and isolates its `torch.compile` cache under
+`/root/.cache/vllm-glp` when enabled so toggling between steered and unsteered
+runs never mixes compiled graphs.
+
+Because the control-vector repository is gated on Hugging Face, accept its
+Responsible Use Agreement first, export `HF_TOKEN` (or log in with `hf auth login`),
+and start with `GLP_STEERING=1`:
+
+```bash
+HF_TOKEN=hf_... GLP_STEERING=1 ./start.sh
+```
+
+On first launch, `serve.sh` downloads the pinned snapshot into `~/models/msuiche/`
+and verifies its SHA-256 checksum; subsequent launches run fully offline. You can
+also pre-fetch it during installation via `INSTALL_GLP=1 HF_TOKEN=hf_... ./install.sh`
+or mount a local file via `GLP_VECTOR=/path/to/vector.gguf ./start.sh`.
+
+When `GLP_STEERING=1` is active, individual requests can override the strength on
+the fly without restarting via `"vllm_xargs": {"glp_alpha": 0.0}` (or `0.9`,
+`steering_scale` alias also accepted). KV prefix cache blocks are automatically
+salted by the effective alpha so unsteered (`0.0`) and steered (`0.9`) requests
+can safely share one server and even run concurrently in the same batch. Setting
+`GLP_STEERING=1 GLP_ALPHA=0.0` lets `llama-swap` expose both default and steered
+aliases on a single loaded container with zero-second switching (see
+[examples/llama-swap.yaml](examples/llama-swap.yaml)).
 
 For interactive traffic, try `PREFILL_YIELD=short ./start.sh`. With a free slot,
 the scheduler gives queued work a turn at a prefill boundary. During sustained
