@@ -65,11 +65,13 @@ class LauncherTests(unittest.TestCase):
     def test_native_defaults_and_cache(self):
         args = self.launch()
         self.assertNotIn("--scheduler-cls", args)
+        self.assertNotIn("--kernel-config", args)
         self.assertIn("CUDA_CACHE_PATH=/root/.cache/nv-compute", args)
         self.assertIn("CUDA_CACHE_MAXSIZE=4294967296", args)
         self.assertIn("VLLM_MUSE_PROMPT_TOKEN_CACHE=1", args)
         self.assertIn("VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS=0", args)
         self.assertIn("VLLM_MUSE_NVFP4_NATIVE_PREFILL=2", args)
+        self.assertIn("VLLM_MUSE_SPLIT_SWA=0", args)
         self.assertFalse(any(a.startswith("VLLM_MUSE_GLP_") for a in args))
         self.assertFalse(any(a.startswith("VLLM_CACHE_ROOT=") for a in args))
         self.assertEqual(sum(v.endswith(":ro") for v in args), 2)
@@ -81,6 +83,31 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(spec["num_speculative_tokens"], 15)
         self.assertEqual(spec["rejection_sample_method"], "block")
         self.assertEqual(spec["draft_sample_method"], "probabilistic")
+
+    def test_mlp_backend_only_overrides_w4a4(self):
+        args = self.launch(NVFP4_MLP_BACKEND="auto", NVFP4_W4A16_BACKEND="auto")
+        self.assertNotIn("--kernel-config", args)
+        for backend in ("flashinfer_cutlass", "flashinfer_b12x"):
+            args = self.launch(NVFP4_MLP_BACKEND=backend, NVFP4_W4A16_BACKEND="auto")
+            self.assertEqual(json.loads(args[args.index("--kernel-config") + 1]),
+                             {"linear_backend_per_quant": {"nvfp4_w4a4": backend}})
+        self.launch(fail="NVFP4_MLP_BACKEND", NVFP4_MLP_BACKEND="invalid")
+
+    def test_w4a16_backend_only_overrides_w4a16(self):
+        for backend in ("marlin", "humming"):
+            with self.subTest(backend=backend):
+                args = self.launch(NVFP4_W4A16_BACKEND=backend)
+                config = json.loads(args[args.index("--kernel-config") + 1])
+                self.assertEqual(config, {"linear_backend_per_quant": {"nvfp4_w4a16": backend}})
+        self.launch(fail="NVFP4_W4A16_BACKEND", NVFP4_W4A16_BACKEND="flashinfer_b12x")
+
+    def test_nvfp4_backend_overrides_share_a_kernel_config(self):
+        args = self.launch(NVFP4_MLP_BACKEND="flashinfer_b12x", NVFP4_W4A16_BACKEND="marlin")
+        self.assertEqual(args.count("--kernel-config"), 1)
+        config = json.loads(args[args.index("--kernel-config") + 1])
+        self.assertEqual(config, {"linear_backend_per_quant": {
+            "nvfp4_w4a4": "flashinfer_b12x", "nvfp4_w4a16": "marlin",
+        }})
 
     def test_optional_features(self):
         custom = '{"image":2,"video":0}'
@@ -100,6 +127,8 @@ class LauncherTests(unittest.TestCase):
         for value in ("-1", "08", "1e4", "on"):
             self.launch(fail="NVFP4_SPLIT_KV_MIN_TOKENS", NVFP4_SPLIT_KV_MIN_TOKENS=value)
         self.assertIn("VLLM_MUSE_NVFP4_NATIVE_PREFILL=0", self.launch(NVFP4_NATIVE_PREFILL="0"))
+        self.assertIn("VLLM_MUSE_SPLIT_SWA=1", self.launch(SPLIT_SWA="1"))
+        self.launch(fail="SPLIT_SWA", SPLIT_SWA="2")
         self.assertIn("VLLM_MUSE_NVFP4_NATIVE_PREFILL=1", self.launch(NVFP4_NATIVE_PREFILL="1"))
         for value in ("-1", "3", "on", "02"):
             self.launch(fail="NVFP4_NATIVE_PREFILL", NVFP4_NATIVE_PREFILL=value)

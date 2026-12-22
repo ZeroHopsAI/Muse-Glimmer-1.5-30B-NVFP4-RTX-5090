@@ -1,6 +1,5 @@
-ARG BASE_IMAGE=vllm/vllm-openai@sha256:2abda28d50bf84be954eb207cbe0f0bae70579b7c457761cdf0b4131b86e0c1e
+ARG BASE_IMAGE=vllm/vllm-openai@sha256:5b98bd1ff3a05d6769438a24fdf2b700a6a97fd34a2981379d49f8b28c65e903
 FROM ${BASE_IMAGE}
-COPY pr75696_muse_glimmer_1_5.patch /tmp/pr75696_muse_glimmer_1_5.patch
 COPY patch_nvfp4_kv_page.py /tmp/patch_nvfp4_kv_page.py
 COPY patch_muse_api.py /tmp/patch_muse_api.py
 COPY patch_xqa_splits.py /tmp/patch_xqa_splits.py
@@ -9,6 +8,8 @@ COPY muse_scheduler.py /tmp/muse_scheduler.py
 COPY patch_muse_token_cache.py /tmp/patch_muse_token_cache.py
 COPY muse_token_cache.py /tmp/muse_token_cache.py
 COPY patch_nvfp4_split_kv.py /tmp/patch_nvfp4_split_kv.py
+COPY patch_sm120_swa.py sm120_swa_splitkv.py /tmp/
+COPY LICENSE-Apache-2.0 /usr/local/share/licenses/muse-swa/LICENSE
 COPY sm120_nvfp4_prefill.cu /tmp/sm120_nvfp4_prefill.cu
 COPY muse_sm120_nvfp4_prefill.py /tmp/muse_sm120_nvfp4_prefill.py
 COPY patch_sm120_nvfp4_prefill.py /tmp/patch_sm120_nvfp4_prefill.py
@@ -16,7 +17,6 @@ COPY muse_glp.py /tmp/muse_glp.py
 COPY patch_muse_glp.py /tmp/patch_muse_glp.py
 RUN set -eux; \
     SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
-    patch -d "${SITE_PACKAGES}" -p1 --forward < /tmp/pr75696_muse_glimmer_1_5.patch; \
     python3 -I /tmp/patch_nvfp4_kv_page.py; \
     python3 -I /tmp/patch_muse_api.py; \
     python3 -I /tmp/patch_xqa_splits.py; \
@@ -32,6 +32,8 @@ RUN set -eux; \
       /tmp/sm120_nvfp4_prefill.cu -o /usr/local/lib/libmuse_sm120_nvfp4_prefill.so; \
     mv /tmp/muse_sm120_nvfp4_prefill.py "${SITE_PACKAGES}/vllm/v1/attention/backends/"; \
     python3 -I /tmp/patch_sm120_nvfp4_prefill.py; \
+    mv /tmp/sm120_swa_splitkv.py "${SITE_PACKAGES}/vllm/v1/attention/ops/"; \
+    python3 -I /tmp/patch_sm120_swa.py; \
     python3 -m py_compile \
       "${SITE_PACKAGES}/vllm/model_executor/models/muse_glimmer.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/muse_glp.py" \
@@ -43,12 +45,17 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/renderers/muse_token_cache.py" \
       "${SITE_PACKAGES}/vllm/renderers/hf.py" \
       "${SITE_PACKAGES}/vllm/reasoning/muse_reasoning_parser.py" \
+      "${SITE_PACKAGES}/vllm/tool_parsers/muse_glimmer_tool_parser.py" \
+      "${SITE_PACKAGES}/vllm/tool_parsers/muse_tool_parser.py" \
+      "${SITE_PACKAGES}/vllm/parser/abstract_parser.py" \
       "${SITE_PACKAGES}/vllm/v1/structured_output/__init__.py" \
       "${SITE_PACKAGES}/vllm/entrypoints/anthropic/serving.py" \
       "${SITE_PACKAGES}/vllm/entrypoints/anthropic/api_router.py" \
       "${SITE_PACKAGES}/vllm/entrypoints/openai/chat_completion/serving.py" \
       "${SITE_PACKAGES}/vllm/v1/attention/backends/flashinfer.py" \
+      "${SITE_PACKAGES}/vllm/v1/attention/backends/flash_attn.py" \
+      "${SITE_PACKAGES}/vllm/v1/attention/ops/sm120_swa_splitkv.py" \
       "${SITE_PACKAGES}/vllm/v1/attention/backends/muse_sm120_nvfp4_prefill.py" \
       "${SITE_PACKAGES}/flashinfer/prefill.py" \
       "${SITE_PACKAGES}/flashinfer/xqa.py"; \
-    rm -f /tmp/pr75696_muse_glimmer_1_5.patch /tmp/patch_*.py /tmp/sm120_nvfp4_prefill.cu
+    rm -f /tmp/patch_*.py /tmp/sm120_nvfp4_prefill.cu

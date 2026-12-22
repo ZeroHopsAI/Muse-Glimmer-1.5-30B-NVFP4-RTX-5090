@@ -26,11 +26,15 @@ def chat_stream_args(
 ):
     serving = OpenAIServingChat.__new__(OpenAIServingChat)
     serving.response_role = "assistant"
-    serving.parser_cls = None
-    serving.enable_auto_tools = False
+    serving.online_renderer = SimpleNamespace(
+        parser=None,
+        parser_kwargs=lambda _: {},
+        enable_auto_tools=False,
+        include_reasoning_tokens_details=True,
+        get_chat_response_role=lambda _request, role, _params: role,
+    )
     serving.enable_force_include_usage = False
     serving.enable_prompt_tokens_details = details
-    serving._include_reasoning_tokens_details = True
     serving.enable_log_outputs = False
     serving.enable_per_request_metrics = False
     serving.system_fingerprint = None

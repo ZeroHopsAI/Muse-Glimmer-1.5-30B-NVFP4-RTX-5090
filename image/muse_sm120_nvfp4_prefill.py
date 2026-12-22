@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -113,6 +114,19 @@ class Sm120Nvfp4PrefillPlan:
     num_splits: int
     q_passes: int
     is_hnd: bool
+
+
+@dataclass(slots=True)
+class DeferredFlashInferPlan:
+    plan: Callable[[], None] | None
+    copied: torch.cuda.Event
+
+    def prepare(self) -> None:
+        if self.plan is not None:
+            self.plan()
+            # FlashInfer reuses its pinned workspace on the next batch.
+            self.copied.record()
+            self.plan = None
 
 
 class Sm120Nvfp4PrefillRunner:

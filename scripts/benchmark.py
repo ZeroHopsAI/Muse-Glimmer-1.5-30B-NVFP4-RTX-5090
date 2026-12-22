@@ -697,7 +697,7 @@ def main():
     parser.add_argument("--cases", nargs="+", default=DEFAULT_CASES,
                         help="mixed, code-first, prefill-first, prefill-N, edit-N, fanout-N, isolated-N, recall-N "
                              "(N is exact prompt tokens) "
-                             "or workload:concurrency:temperature")
+                             "or workload:concurrency:temperature (1, 2, 4 or 8 streams)")
     args = parser.parse_args()
     args.base_url = args.base_url.rstrip("/").removesuffix("/v1")
     if args.output.exists():
@@ -732,7 +732,7 @@ def main():
                 parser.error(f"{case} requires an integer prompt size of at least 1024")
             continue
         parts = case.split(":")
-        if len(parts) != 3 or parts[0] not in PROMPTS or parts[1] not in ("1", "2", "4") or parts[2] not in ("0", "1"):
+        if len(parts) != 3 or parts[0] not in PROMPTS or parts[1] not in ("1", "2", "4", "8") or parts[2] not in ("0", "1"):
             parser.error(f"unknown benchmark case: {case}")
     trials = []
     report = {"plan": vars(args), "trials": trials}

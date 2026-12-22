@@ -1,20 +1,9 @@
-"""Fix Muse Glimmer 1.5 API, reasoning parser, and /v1/messages prefix-cache probe:
-1. Define reasoning_start_str / reasoning_end_str on MuseReasoningParser so
-   Anthropic thinking.budget_tokens works (instead of HTTP 400) and startup
-   auto-initializes reasoning token IDs cleanly.
-2. Enable count_reasoning_tokens on MuseGlimmerReasoningParser so
-   usage.reasoning_tokens is reported accurately instead of always 0.
-3. Mark the StructuredOutputManager reasoner instance with
-   _for_structured_output=True so response_format: json_schema activates the
-   grammar on `to=user<|message|>` without altering DelegatingParser tool
-   handoff or streaming.
-4. Strip HF `{% generation %}` / `{% endgeneration %}` tags inside
-   Anthropic's _detect_merge_inline_system probe so inline system messages
-   stay inline instead of invalidating the conversation prefix cache.
-5. Apply the server's SSE keep-alive interval to streaming /v1/messages.
-6. Include prompt token details in continuous usage for chat echo chunks.
-7. Decode only the current assistant turn in the Glimmer parser's
-   is_reasoning_end instead of the whole prompt on every call.
+"""Patch Muse API behavior on the pinned vLLM nightly.
+
+Keep tool handoff separate from structured answer grammar, restrict prompt
+decoding to the current turn, and preserve streamed content and tool types.
+Also support Anthropic thinking budgets, prefix reuse and SSE heartbeats,
+and report continuous usage on OpenAI echo chunks.
 """
 from pathlib import Path
 
@@ -22,7 +11,7 @@ import vllm
 
 root = Path(vllm.__file__).resolve().parent
 
-# 1-3a. Patch vllm/reasoning/muse_reasoning_parser.py
+# Reasoning markers and prompt decoding.
 mp = root / "reasoning/muse_reasoning_parser.py"
 txt = mp.read_text()
 
@@ -54,15 +43,6 @@ new_end = """        remainder = self._tool_channel_remainder(text)
         return False"""
 assert txt.count(old_end) == 1, f"Expected 1 old_end anchor in {mp}"
 txt = txt.replace(old_end, new_end, 1)
-
-old_cnt = """    def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
-        \"\"\"Count reasoning-body tokens, excluding header and marker tokens.\"\"\"
-        if self._glimmer_compat:
-            return super().count_reasoning_tokens(token_ids)"""
-new_cnt = """    def count_reasoning_tokens(self, token_ids: Sequence[int]) -> int:
-        \"\"\"Count reasoning-body tokens, excluding header and marker tokens.\"\"\""""
-assert txt.count(old_cnt) == 1, f"Expected 1 old_cnt anchor in {mp}"
-txt = txt.replace(old_cnt, new_cnt, 1)
 
 old_helper = """def _muse_messages(text: str)"""
 new_helper = """def _last_index(ids: Sequence[int], value: int) -> int:
@@ -136,7 +116,7 @@ txt = txt.replace(old_streaming, new_streaming, 1)
 mp.write_text(txt)
 print(f"Patched {mp}")
 
-# 3b. Patch vllm/v1/structured_output/__init__.py
+# Activate grammar on the answer channel.
 sp = root / "v1/structured_output/__init__.py"
 stxt = sp.read_text()
 old_get = """            structured_req.reasoner = self.reasoner_cls(
@@ -156,7 +136,7 @@ stxt = stxt.replace(old_get, new_get, 1)
 sp.write_text(stxt)
 print(f"Patched {sp}")
 
-# 4. Patch vllm/entrypoints/anthropic/serving.py inline-system probe
+# Patch vllm/entrypoints/anthropic/serving.py inline-system probe
 ap = root / "entrypoints/anthropic/serving.py"
 atxt = ap.read_text()
 old_probe = """            env.from_string(chat_template).render("""
@@ -171,7 +151,7 @@ atxt = atxt.replace(old_probe, new_probe, 1)
 ap.write_text(atxt)
 print(f"Patched {ap}")
 
-# 5. Wrap the final Anthropic SSE stream, after event conversion.
+# Wrap the final Anthropic SSE stream, after event conversion.
 ar = root / "entrypoints/anthropic/api_router.py"
 artxt = ar.read_text()
 old_import = "from vllm.logger import init_logger"
@@ -191,11 +171,11 @@ assert artxt.count(old_stream) == 1, f"Expected 1 old_stream anchor in {ar}"
 ar.write_text(artxt.replace(old_stream, new_stream, 1))
 print(f"Patched {ar}")
 
-# 6. Match role and final usage details on echoed chat content.
+# Match role and final usage details on echoed chat content.
 cp = root / "entrypoints/openai/chat_completion/serving.py"
 ctxt = cp.read_text()
 echo_usage = """                                            _make_completion_tokens_details(0)
-                                            if self._include_reasoning_tokens_details
+                                            if include_reasoning_details
                                             else None
                                         ),
                                     )"""
@@ -215,3 +195,290 @@ new_echo = echo_usage + """
 assert ctxt.count(old_echo) == 1, f"Expected 1 old_echo anchor in {cp}"
 cp.write_text(ctxt.replace(old_echo, new_echo, 1))
 print(f"Patched {cp}")
+
+# Preserve Muse Glimmer's wire format across tool and JSON answer channels.
+def replace_once(text, old, new, path):
+    assert text.count(old) == 1, f"Expected one anchor in {path}: {old[:80]!r}"
+    return text.replace(old, new, 1)
+
+
+def patch(path, old, new):
+    path.write_text(replace_once(path.read_text(), old, new, path))
+
+
+txt = mp.read_text()
+txt = replace_once(
+    txt,
+    "class MuseReasoningParser(ReasoningParser):",
+    """def _muse_tools_enabled(request: ChatCompletionRequest | ResponsesRequest) -> bool:
+    return bool(request.tools) and request.tool_choice != "none"
+
+
+def muse_expects_json(request: ChatCompletionRequest | ResponsesRequest) -> bool:
+    format = getattr(request, "response_format", None)
+    if format is None:
+        format = getattr(getattr(request, "text", None), "format", None)
+    if getattr(format, "type", None) in ("json_schema", "json_object"):
+        return True
+    structured = getattr(request, "structured_outputs", None)
+    return structured is not None and (
+        structured.json is not None or structured.json_object is True
+    )
+
+
+class MuseReasoningParser(ReasoningParser):""",
+    mp,
+)
+txt = replace_once(
+    txt,
+    '        self._emitted_content: str = ""',
+    '        self._emitted_content: str = ""\n'
+    '        self._checked_stream_tool_handoff = False\n'
+    '        self._muse_can_handoff = False\n'
+    '        self._muse_json_answer = False',
+    mp,
+)
+txt = replace_once(
+    txt,
+    "    def adjust_request(",
+    """    def set_muse_response_format(
+        self, request: ChatCompletionRequest | ResponsesRequest, has_tool_parser: bool
+    ) -> None:
+        self._muse_json_answer = self._glimmer_compat and muse_expects_json(request)
+        self._muse_can_handoff = has_tool_parser and _muse_tools_enabled(request)
+
+    def adjust_request(""",
+    mp,
+)
+txt = replace_once(
+    txt,
+    "        return self.is_reasoning_end(input_ids)\n\n    def extract_content_ids",
+    """        if self._checked_stream_tool_handoff and not self._for_structured_output:
+            # Use the same channel scan that selected this delta's handoff.
+            return self._tool_handoff_done
+        return self.is_reasoning_end(input_ids)
+
+    def extract_content_ids""",
+    mp,
+)
+txt = replace_once(
+    txt,
+    "    @classmethod\n    def _classify_bodies(cls, text: str) -> tuple[str, str]:",
+    """    @staticmethod
+    def _streaming_tool_remainder(text: str) -> str:
+        if _FUNCTION_CALLS_OPEN not in text and "<atem:invoke" not in text:
+            return ""
+        for header, (recipient, body, _, _) in zip(
+            _MUSE_HEADER_RE.finditer(text), _muse_messages(text)
+        ):
+            if recipient not in _MUSE_NON_TOOL_RECIPIENTS and (
+                _FUNCTION_CALLS_OPEN in body or "<atem:invoke" in body
+            ):
+                return text[header.start() :]
+        return ""
+
+    @classmethod
+    def _classify_bodies(
+        cls, text: str, *, final: bool = False, json_answer: bool = False
+    ) -> tuple[str, str]:""",
+    mp,
+)
+txt = replace_once(
+    txt,
+    "            if not terminators:\n                body = _trim_open_body(body)",
+    "            if not terminators and not final:\n                body = _trim_open_body(body)",
+    mp,
+)
+txt = replace_once(
+    txt,
+    '                recipient in ("user", "commentary")\n                and _FUNCTION_CALLS_OPEN',
+    '                (recipient == "user" or (recipient == "commentary" and not json_answer))\n'
+    '                and _FUNCTION_CALLS_OPEN',
+    mp,
+)
+txt = replace_once(
+    txt,
+    "        _, content_body = self._classify_bodies(previous_text)",
+    """        _, content_body = self._classify_bodies(
+            previous_text,
+            final=self._glimmer_compat,
+            json_answer=self._glimmer_compat and muse_expects_json(request),
+        )""",
+    mp,
+)
+txt = replace_once(
+    txt,
+    """        if "<atem:invoke" in remainder or _FUNCTION_CALLS_OPEN in remainder:
+            return reasoning, (remainder or None)
+        content_bodies = _CONTENT_RE.findall(model_output)""",
+    """        json_answer = muse_expects_json(request)
+        framed_tool_call = self._streaming_tool_remainder(remainder)
+        has_channel = _CHANNEL_HEADER_RE.search(model_output) is not None
+        unframed_tool_call = not has_channel and (
+            "<atem:invoke" in remainder or _FUNCTION_CALLS_OPEN in remainder
+        )
+        if _muse_tools_enabled(request) and (
+            framed_tool_call or (unframed_tool_call and not json_answer)
+        ):
+            if json_answer:
+                remainder = "".join(
+                    framed
+                    for recipient, _, _, framed in _muse_messages(remainder)
+                    if recipient not in (None, "self", "developer", "commentary")
+                )
+            return reasoning, remainder or None
+        # Do not strip the channel from echoed markup and pass it to the
+        # tool parser as an unframed call.
+        if has_channel:
+            _, content = self._classify_bodies(model_output, final=True, json_answer=json_answer)
+            return reasoning, content or None
+        content_bodies = _CONTENT_RE.findall(model_output)""",
+    mp,
+)
+txt = replace_once(
+    txt,
+    """        curr_reason, curr_content = self._classify_bodies(current_text)""",
+    """        handoff = ""
+        if self._glimmer_compat and not self._tool_handoff_done:
+            self._checked_stream_tool_handoff = True
+            if self._muse_can_handoff:
+                handoff = self._streaming_tool_remainder(current_text)
+        before_tool = current_text[: -len(handoff)] if handoff else current_text
+        curr_reason, curr_content = self._classify_bodies(
+            before_tool, final=bool(handoff), json_answer=self._muse_json_answer
+        )""",
+    mp,
+)
+txt = replace_once(
+    txt,
+    """        handoff = ""
+        if not self._tool_handoff_done:
+            remainder = self._tool_channel_remainder(current_text)
+            if _FUNCTION_CALLS_OPEN in remainder or "<atem:invoke" in remainder:
+                handoff = remainder
+                self._tool_handoff_done = True
+        if handoff:""",
+    """        if handoff:
+            self._tool_handoff_done = True""",
+    mp,
+)
+txt = replace_once(
+    txt,
+    '''                handoff = f"to=commentary<|message|>{content_delta}<|eom|>{handoff}"
+            return DeltaMessage(reasoning=reasoning_delta or None, content=handoff)''',
+    '''                handoff = f"to=user<|message|>{content_delta}<|eom|>{handoff}"
+            if reasoning_delta:
+                handoff = f"to=self<|message|>{reasoning_delta}<|eom|>{handoff}"
+            return DeltaMessage(content=handoff)''',
+    mp,
+)
+mp.write_text(txt)
+
+glimmer_tool = root / "tool_parsers/muse_glimmer_tool_parser.py"
+patch(
+    glimmer_tool,
+    "    _preserve_string_parameters = False",
+    "    _preserve_string_parameters = True\n    _glimmer_compat = True",
+)
+
+patch(glimmer_tool, '    _non_tool_recipients = ("self", "user", "commentary")\n', "")
+
+tp = root / "tool_parsers/muse_tool_parser.py"
+ttxt = tp.read_text()
+ttxt = replace_once(
+    ttxt,
+    "    _preserve_string_parameters = True",
+    "    _preserve_string_parameters = True\n    _glimmer_compat = False",
+    tp,
+)
+ttxt = replace_once(
+    ttxt,
+    "            return {}  # MuseGlimmer keeps legacy decoding, so it never walks.",
+    "            return {}",
+    tp,
+)
+ttxt = replace_once(
+    ttxt,
+    "from vllm.renderers.chat_utils import make_tool_call_id",
+    "from vllm.reasoning.muse_reasoning_parser import muse_expects_json\n"
+    "from vllm.renderers.chat_utils import make_tool_call_id",
+    tp,
+)
+ttxt = replace_once(
+    ttxt,
+    "    def _visible_channels(cls, text: str) -> tuple[str, str, bool, bool]:",
+    """    def _visible_channels(
+        cls, text: str, *, json_answer: bool = False
+    ) -> tuple[str, str, bool, bool]:""",
+    tp,
+)
+ttxt = replace_once(
+    ttxt,
+    "            elif rcpt in cls._content_recipients:",
+    """            elif rcpt in cls._content_recipients and (not json_answer or rcpt == "user"):""",
+    tp,
+)
+ttxt = replace_once(
+    ttxt,
+    """                current_text
+            )
+
+            # Trim the tail""",
+    """                current_text, json_answer=self._glimmer_json_answer(request)
+            )
+
+            # Trim the tail""",
+    tp,
+)
+ttxt = replace_once(
+    ttxt,
+    "    # ---------------- streaming ----------------",
+    """    def _glimmer_json_answer(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> bool:
+        return self._glimmer_compat and muse_expects_json(request)
+
+    def get_streaming_fallback_content(
+        self, previous_text: str, request: ChatCompletionRequest | ResponsesRequest
+    ) -> str | None:
+        if not self._glimmer_compat:
+            return None
+        content, _, _, _ = self._visible_channels(
+            previous_text, json_answer=self._glimmer_json_answer(request)
+        )
+        return content[self._streamed_content_len :] or None
+
+    # ---------------- streaming ----------------""",
+    tp,
+)
+tp.write_text(ttxt)
+
+dp = root / "parser/abstract_parser.py"
+dtxt = dp.read_text()
+dtxt = replace_once(
+    dtxt,
+    """        fallback_fn = getattr(
+            self._reasoning_parser, "get_streaming_fallback_content", None
+        )
+        if fallback_fn is not None and not state.reasoning_ended:""",
+    """        owner = self._tool_parser if state.tool_call_text_started else (
+            self._reasoning_parser if not state.reasoning_ended else None
+        )
+        fallback_fn = getattr(owner, "get_streaming_fallback_content", None)
+        if fallback_fn is not None:""",
+    dp,
+)
+dtxt = replace_once(
+    dtxt,
+    """        state = self._stream_state
+
+        if not state.prompt_reasoning_checked""",
+    """        state = self._stream_state
+        set_response_format = getattr(self._reasoning_parser, "set_muse_response_format", None)
+        if set_response_format is not None:
+            set_response_format(request, self._tool_parser is not None)
+
+        if not state.prompt_reasoning_checked""",
+    dp,
+)
+dp.write_text(dtxt)

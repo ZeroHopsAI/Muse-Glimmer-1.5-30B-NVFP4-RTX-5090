@@ -7,6 +7,7 @@ Controlled by VLLM_MUSE_NVFP4_NATIVE_PREFILL (set to 2 by default in serve.sh):
 """
 
 from pathlib import Path
+from textwrap import indent
 
 import vllm
 
@@ -27,6 +28,7 @@ replace_once(
     '_NVFP4_SPLIT_KV_MIN_TOKENS = int(os.environ.get("VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS", "0"))\n',
     '''_NVFP4_SPLIT_KV_MIN_TOKENS = int(os.environ.get("VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS", "0"))
 from vllm.v1.attention.backends.muse_sm120_nvfp4_prefill import (
+    DeferredFlashInferPlan as _DeferredFlashInferPlan,
     GROUP_SIZE as _SM120_NVFP4_GROUP_SIZE,
     HEAD_DIM as _SM120_NVFP4_HEAD_DIM,
     Sm120Nvfp4PrefillPlan as _Sm120Nvfp4PrefillPlan,
@@ -36,7 +38,7 @@ from vllm.v1.attention.backends.muse_sm120_nvfp4_prefill import (
 ''',
 )
 
-# 2. Extend FIPrefill dataclass with optional sm120_plan & sm120_runner
+# 2. Extend FIPrefill with the native plan and optional deferred fallback.
 replace_once(
     backend,
     """@dataclass(slots=True)
@@ -52,13 +54,16 @@ class FIPrefill:
     wrapper: BatchPrefillWithPagedKVCacheWrapper | BatchDCPPrefillWrapper
     sm120_plan: _Sm120Nvfp4PrefillPlan | None = None
     sm120_runner: _Sm120Nvfp4PrefillRunner | None = None
+    deferred_plan: _DeferredFlashInferPlan | None = None
 """,
 )
 
 # 3. Initialize lazy runner on FlashInferMetadataBuilder & build plan when eligible
 replace_once(
     backend,
-    """                attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)""",
+    """                if self.use_dcp:
+                    assert isinstance(prefill_wrapper, BatchDCPPrefillWrapper)
+                    prefill_wrapper.plan(""",
     """                sm120_plan = None
                 sm120_runner = None
                 q_passes = _sm120_nvfp4_q_passes()
@@ -92,17 +97,77 @@ replace_once(
                         q_passes=q_passes,
                         is_hnd=is_hnd,
                     )
-                attn_metadata.prefill = FIPrefill(
+                prefill = FIPrefill(
                     wrapper=prefill_wrapper,
                     sm120_plan=sm120_plan,
                     sm120_runner=sm120_runner,
-                )""",
+                )
+                if self.use_dcp:
+                    assert isinstance(prefill_wrapper, BatchDCPPrefillWrapper)
+                    prefill_wrapper.plan(""",
 )
 
-# 4. Dispatch to our SM120 native NVFP4 kernel inside forward() when eligible
+# 4. Build the FlashInfer plan on demand if the native path can run outside a full graph.
 replace_once(
     backend,
-    """                    else:
+    """                    prefill_wrapper.plan(
+                        qo_indptr=qo_indptr_prefill_cpu,
+                        paged_kv_indptr=paged_kv_indptr_prefill_cpu,""",
+    """                    plan_kwargs = dict(
+                        qo_indptr=qo_indptr_prefill_cpu,
+                        paged_kv_indptr=paged_kv_indptr_prefill_cpu,""",
+)
+replace_once(
+    backend,
+    """                attn_metadata.prefill = FIPrefill(wrapper=prefill_wrapper)""",
+    """                    graph_mode = self.vllm_config.compilation_config.cudagraph_mode
+                    if (
+                        sm120_plan is not None
+                        and PIN_MEMORY
+                        and graph_mode is not None
+                        and graph_mode.mixed_mode() != CUDAGraphMode.FULL
+                        # A uniform verify-width batch can take a full graph.
+                        and (
+                            graph_mode.decode_mode() != CUDAGraphMode.FULL
+                            or common_attn_metadata.max_query_len
+                            > max_decode_query_len(self.vllm_config)
+                        )
+                    ):
+                        prefill.deferred_plan = _DeferredFlashInferPlan(
+                            partial(prefill_wrapper.plan, **plan_kwargs), self._plan_copied
+                        )
+                    else:
+                        prefill_wrapper.plan(**plan_kwargs)
+                attn_metadata.prefill = prefill""",
+)
+
+# 5. Dispatch with runtime scale and dtype checks before preparing the fallback.
+prefill_wrapper_checks = """                    assert prefill_wrapper._window_left == self.window_left
+                    assert prefill_wrapper._logits_soft_cap == (
+                        self.logits_soft_cap or 0.0
+                    )
+                    assert prefill_wrapper._sm_scale == self.scale
+                    assert prefill_wrapper._causal == attn_metadata.causal"""
+replace_once(
+    backend,
+    prefill_wrapper_checks + "\n\n                    if self.is_kvcache_nvfp4:",
+    """                    if self.is_kvcache_nvfp4:""",
+)
+prefill_wrapper_run = """                    if isinstance(
+                        prefill_wrapper, BatchAttentionWithAttentionSinkWrapper
+                    ):
+                        assert self.sinks is not None
+                        prefill_wrapper.run(
+                            prefill_query,
+                            kv_cache_for_fi,
+                            self.sinks,
+                            self.scale
+                            * self.get_q_scale(layer, prefill_query.dtype)
+                            * layer._k_scale_float,
+                            v_scale=layer._v_scale_float,
+                            out=out_prefill,
+                        )
+                    else:
                         prefill_wrapper.run(
                             prefill_query,
                             kv_cache_for_fi,
@@ -111,8 +176,11 @@ replace_once(
                             v_scale=layer._v_scale_float,
                             out=out_prefill,
                             kv_cache_sf=kv_cache_sf,
-                        )""",
-    """                    elif (
+                        )"""
+replace_once(
+    backend,
+    prefill_wrapper_run,
+    """                    if (
                         attn_metadata.prefill.sm120_plan is not None
                         and attn_metadata.prefill.sm120_runner is not None
                         and kv_cache_sf is not None
@@ -133,13 +201,8 @@ replace_once(
                             sm_scale=self.scale,
                         )
                     else:
-                        prefill_wrapper.run(
-                            prefill_query,
-                            kv_cache_for_fi,
-                            q_scale=self.get_q_scale(layer, prefill_query.dtype),
-                            k_scale=layer._k_scale_float,
-                            v_scale=layer._v_scale_float,
-                            out=out_prefill,
-                            kv_cache_sf=kv_cache_sf,
-                        )""",
+                        if attn_metadata.prefill.deferred_plan is not None:
+                            attn_metadata.prefill.deferred_plan.prepare()
+"""
+    + indent(prefill_wrapper_checks + "\n" + prefill_wrapper_run, "    "),
 )

@@ -16,9 +16,8 @@ def test_configured_q_passes():
     for raw, expected in [("", 0), ("0", 0), ("off", 0), ("1", 1), ("2", 2)]:
         with mock.patch.dict(os.environ, {mod.ENV_MODE: raw}, clear=False):
             assert mod.configured_q_passes() == expected
-    with mock.patch.dict(os.environ, {mod.ENV_MODE: "3"}, clear=False):
-        with pytest.raises(ValueError):
-            mod.configured_q_passes()
+    with mock.patch.dict(os.environ, {mod.ENV_MODE: "3"}), pytest.raises(ValueError):
+        mod.configured_q_passes()
 
 
 def test_build_tile_lists():
@@ -41,6 +40,30 @@ def test_choose_num_splits():
     assert mod.choose_num_splits(1, 2, 512, sm_count=170) == 1
     # Respects minimum 512 tokens per split
     assert mod.choose_num_splits(1, 2, 2048, sm_count=170) == 4
+
+
+def test_deferred_flashinfer_plan_records_copy_once():
+    calls = mock.Mock()
+    fallback = mod.DeferredFlashInferPlan(calls.plan, calls.event)
+
+    assert calls.mock_calls == []
+    fallback.prepare()
+    fallback.prepare()
+
+    assert calls.mock_calls == [mock.call.plan(), mock.call.event.record()]
+
+
+def test_deferred_flashinfer_plan_retries_after_planner_failure():
+    calls = mock.Mock()
+    calls.plan.side_effect = [RuntimeError("plan failed"), None]
+    fallback = mod.DeferredFlashInferPlan(calls.plan, calls.event)
+
+    with pytest.raises(RuntimeError, match="plan failed"):
+        fallback.prepare()
+    calls.event.record.assert_not_called()
+    fallback.prepare()
+
+    assert calls.mock_calls == [mock.call.plan(), mock.call.plan(), mock.call.event.record()]
 
 
 @pytest.mark.skipif(

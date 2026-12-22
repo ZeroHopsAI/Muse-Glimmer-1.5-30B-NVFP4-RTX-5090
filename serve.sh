@@ -11,6 +11,9 @@ PREFIX_CACHE_RETENTION_INTERVAL="${PREFIX_CACHE_RETENTION_INTERVAL:-0}"
 PROMPT_TOKEN_CACHE="${PROMPT_TOKEN_CACHE:-1}"
 NVFP4_SPLIT_KV_MIN_TOKENS="${NVFP4_SPLIT_KV_MIN_TOKENS:-0}"
 NVFP4_NATIVE_PREFILL="${NVFP4_NATIVE_PREFILL:-2}"
+SPLIT_SWA="${SPLIT_SWA:-0}"
+NVFP4_MLP_BACKEND="${NVFP4_MLP_BACKEND:-auto}"
+NVFP4_W4A16_BACKEND="${NVFP4_W4A16_BACKEND:-auto}"
 GLP_VECTOR="${GLP_VECTOR:-}"
 GLP_STEERING="${GLP_STEERING:-${GLP_VECTOR:+1}}"
 GLP_STEERING="${GLP_STEERING:-0}"
@@ -23,6 +26,9 @@ die() { echo "[muse-glimmer] $*" >&2; exit 1; }
 [[ "$PROMPT_TOKEN_CACHE" =~ ^[01]$ ]] || die "PROMPT_TOKEN_CACHE must be 0 or 1"
 [[ "$NVFP4_SPLIT_KV_MIN_TOKENS" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "NVFP4_SPLIT_KV_MIN_TOKENS must be an integer from 0 to 9999999"
 [[ "$NVFP4_NATIVE_PREFILL" =~ ^[012]$ ]] || die "NVFP4_NATIVE_PREFILL must be 0, 1, or 2"
+[[ "$SPLIT_SWA" =~ ^[01]$ ]] || die "SPLIT_SWA must be 0 or 1"
+[[ "$NVFP4_MLP_BACKEND" =~ ^(auto|flashinfer_cutlass|flashinfer_b12x)$ ]] || die "NVFP4_MLP_BACKEND must be auto, flashinfer_cutlass or flashinfer_b12x"
+[[ "$NVFP4_W4A16_BACKEND" =~ ^(auto|marlin|humming)$ ]] || die "NVFP4_W4A16_BACKEND must be auto, marlin or humming"
 [[ "$GLP_STEERING" =~ ^[01]$ ]] || die "GLP_STEERING must be 0 or 1"
 if [[ -n "$GLP_ALPHA" ]]; then
   [[ "$GLP_ALPHA" =~ ^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] || die "GLP_ALPHA must be a finite decimal number"
@@ -83,8 +89,7 @@ done
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-nvfp4}"
 KV_CACHE_SKIP_LAYERS="${KV_CACHE_SKIP_LAYERS:-sliding_window}"
 KV_CACHE_LAYOUT="${KV_CACHE_LAYOUT:-BLNHC}"
-# 4,032 tokens launch 1,008 global-attention blocks, within three passes of
-# 340 on the 170 SMs. At 4,096 the four extra blocks cost a fourth pass.
+# Keep the long-context budget. See the 4,032 vs 4,096 sweep in docs/v5.md.
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4032}"
 TEXT_ONLY="${TEXT_ONLY:-0}"
 SKIP_MM_PROFILING="${SKIP_MM_PROFILING:-1}"
@@ -103,6 +108,17 @@ ARGS=(/models/Muse-Glimmer-1.5-30B-NVFP4
   --sse-keep-alive-interval "$SSE_KEEP_ALIVE_INTERVAL"
   --enable-per-request-metrics
   --enable-prompt-tokens-details)
+
+LINEAR_BACKENDS=""
+if [[ "$NVFP4_MLP_BACKEND" != "auto" ]]; then
+  LINEAR_BACKENDS="\"nvfp4_w4a4\":\"$NVFP4_MLP_BACKEND\""
+fi
+if [[ "$NVFP4_W4A16_BACKEND" != "auto" ]]; then
+  LINEAR_BACKENDS+="${LINEAR_BACKENDS:+,}\"nvfp4_w4a16\":\"$NVFP4_W4A16_BACKEND\""
+fi
+if [[ -n "$LINEAR_BACKENDS" ]]; then
+  ARGS+=(--kernel-config "{\"linear_backend_per_quant\":{$LINEAR_BACKENDS}}")
+fi
 
 case "${PREFILL_YIELD:-off}" in
   off) ;;
@@ -175,5 +191,6 @@ exec docker run --rm --name "muse-glimmer-1.5-$PORT-$$" \
   -e VLLM_MUSE_PROMPT_TOKEN_CACHE="$PROMPT_TOKEN_CACHE" \
   -e VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS="$NVFP4_SPLIT_KV_MIN_TOKENS" \
   -e VLLM_MUSE_NVFP4_NATIVE_PREFILL="$NVFP4_NATIVE_PREFILL" \
+  -e VLLM_MUSE_SPLIT_SWA="$SPLIT_SWA" \
   "${DOCKER_ENV[@]}" \
   "$IMAGE" "${ARGS[@]}"

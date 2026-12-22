@@ -537,6 +537,17 @@ class BenchmarkTests(unittest.TestCase):
                   self.assertRaisesRegex(ValueError, message)):
                 bench.chat(None, "prompt", 0, 21, 128, stream=True)
 
+    def test_eight_stream_decode_is_opt_in(self):
+        self.assertNotIn("tutorial:8:0", bench.DEFAULT_CASES)
+        with TemporaryDirectory() as directory:
+            argv = ["benchmark", "--output", f"{directory}/report.json", "--repeats", "1",
+                    "--cases", "tutorial:8:0"]
+            with (patch.object(sys, "argv", argv), patch.object(bench, "chat"),
+                  patch.object(bench, "decode", return_value={"case": "tutorial-c8-t0"}) as decode,
+                  patch.object(sys, "stdout", new_callable=io.StringIO)):
+                self.assertEqual(bench.main(), 0)
+            self.assertEqual(decode.call_args.args[1:4], ("tutorial", 8, 0))
+
     def test_decode_uses_shared_wall_and_per_request_generation_time(self):
         def reply(args, prompt, temp, seed, cap, effort, start, stream):
             start()

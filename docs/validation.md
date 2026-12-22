@@ -28,22 +28,22 @@ override at a fresh location when running the installer and the server.
 
 ## Check response quality
 
-Capture a serial reference from the original v2 server, then compare the candidate.
+Capture a serial reference on the previous recipe, then compare the candidate.
 Set `BASELINE_URL` for a separate reference endpoint. If both builds use `URL`,
 switch the running server after saving the reference and before replaying the gate.
 
 ```bash
 python3 scripts/quality_gate.py --base-url "${BASELINE_URL:-$URL}" --model "$MODEL" \
-  --serial --output "$REPORTS/v2-serial.json"
+  --serial --output "$REPORTS/baseline-serial.json"
 python3 scripts/quality_gate.py --base-url "$URL" --model "$MODEL" --serial \
-  --baseline "$REPORTS/v2-serial.json" --output "$REPORTS/candidate-serial.json"
+  --baseline "$REPORTS/baseline-serial.json" --output "$REPORTS/candidate-serial.json"
 ```
 
 Start each shared-cache replay with the same request history. To compare cold
 requests, add `--cold` to **both** serial commands and use fresh report paths.
 Each sample then gets its own cache salt and must report zero cached tokens.
 Keep the shared-cache results. A different prompt that populated a shared prefix
-can change subsequent reasoning even at `C=1` on v2.
+can change subsequent reasoning even at `C=1`. See [v5 results](v5.md).
 
 Run the strict concurrency diagnostic separately on the server under test.
 
@@ -56,7 +56,7 @@ The gate checks reasoning and its token counts, tool calls, and structured JSON 
 It takes four samples per probe at each selected concurrency, with synchronized starts
 at `C=4`. Add `--anthropic` to include the Messages API and use it in both comparison runs.
 Baselines must pass and match the model, probe set, cache mode and concurrency levels.
-The original v2 also shows reasoning variation at `T=0` under `C=4`. The strict gate flags it.
+The strict gate flags reasoning variation at `T=0` under `C=4` even if all final answers match.
 API or response validation errors, changes to reasoning or output fingerprints or
 reported OpenAI reasoning counts, and invalid baselines fail the gate. The JSON report
 records issues and hashes. Exit status is `0` for pass, `1` for failure, and `2` for CLI
@@ -208,3 +208,34 @@ decode+prefill `kv_indptr` offsets, non-contiguous `Q`/`O` strides, HND layout,
 and split-KV merges. To compare server modes end to end, run `quality_gate.py`
 and `benchmark.py --cases recall-32768 recall-105000 recall-262144` with
 `NVFP4_NATIVE_PREFILL=2` (default), `1`, and `0` (stock FlashInfer FA2).
+
+## Verify v5 tool calls, vision and attention
+
+Use a running server with vision enabled. The two requests check a numeric
+postal code declared as a string and transcription of the repository banner.
+The client inspects the tool arguments without calling the tool.
+
+```bash
+MUSE_LIVE_BASE_URL="$URL" MUSE_LIVE_MODEL="$MODEL" \
+  python3 -m unittest discover -s tests -p test_live_muse.py -v
+```
+
+For an eight-stream comparison, start the server with `MAX_NUM_SEQS=8` and
+run the following command. The wall rate includes prompt processing. The
+decode rate is per stream. Use `--stream-decode` for aggregate client decode.
+
+```bash
+python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
+  --cases tutorial:4:0 tutorial:8:0 --repeats 3 --output "$REPORTS/eight.json"
+```
+
+With the server stopped, check the optional sliding-window kernel on a free
+5090. This compares causal target and noncausal draft attention with a dense
+FP32 reference and FA2, including uneven batches and CUDA graph replay.
+
+```bash
+source ./config.sh
+docker run --rm --gpus "device=${GPU:-0}" --network none \
+  -v "$PWD:/repo:ro" -w /repo --entrypoint python3 "$IMAGE" \
+  -B scripts/benchmark_swa.py
+```
