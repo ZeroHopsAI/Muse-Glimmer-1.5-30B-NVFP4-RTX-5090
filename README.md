@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.png" alt="Muse Glimmer 1.5" width="100%">
+  <img src="assets/banner.png" alt="Zero Hops Muse Glimmer 1.5, with a pixel-art rabbit and friend riding a graphics card" width="100%">
 </p>
 
 # Muse Glimmer 1.5 30B NVFP4 on a single RTX 5090
