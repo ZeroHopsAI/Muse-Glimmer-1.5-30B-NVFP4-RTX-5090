@@ -38,7 +38,7 @@ class LiveMuseTests(unittest.TestCase):
         self.assertEqual(parse_json(calls[0]["function"]["arguments"]), expected)
 
     def test_banner_text(self):
-        banner = Path(__file__).resolve().parents[1] / "assets/banner.png"
+        banner = Path(__file__).resolve().parents[1] / "assets/muse-glimmer-1-5.png"
         data = base64.b64encode(banner.read_bytes()).decode("ascii")
         message = self.chat([
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}},
