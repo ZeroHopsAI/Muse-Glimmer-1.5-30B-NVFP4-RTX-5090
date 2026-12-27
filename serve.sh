@@ -12,6 +12,7 @@ PROMPT_TOKEN_CACHE="${PROMPT_TOKEN_CACHE:-1}"
 NVFP4_SPLIT_KV_MIN_TOKENS="${NVFP4_SPLIT_KV_MIN_TOKENS:-0}"
 NVFP4_NATIVE_PREFILL="${NVFP4_NATIVE_PREFILL:-2}"
 SPLIT_SWA="${SPLIT_SWA:-0}"
+SM120_FUSIONS="${SM120_FUSIONS:-1}"
 NVFP4_MLP_BACKEND="${NVFP4_MLP_BACKEND:-auto}"
 NVFP4_W4A16_BACKEND="${NVFP4_W4A16_BACKEND:-auto}"
 GLP_VECTOR="${GLP_VECTOR:-}"
@@ -27,6 +28,7 @@ die() { echo "[muse-glimmer] $*" >&2; exit 1; }
 [[ "$NVFP4_SPLIT_KV_MIN_TOKENS" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "NVFP4_SPLIT_KV_MIN_TOKENS must be an integer from 0 to 9999999"
 [[ "$NVFP4_NATIVE_PREFILL" =~ ^[012]$ ]] || die "NVFP4_NATIVE_PREFILL must be 0, 1, or 2"
 [[ "$SPLIT_SWA" =~ ^[01]$ ]] || die "SPLIT_SWA must be 0 or 1"
+[[ "$SM120_FUSIONS" =~ ^[01]$ ]] || die "SM120_FUSIONS must be 0 or 1"
 [[ "$NVFP4_MLP_BACKEND" =~ ^(auto|flashinfer_cutlass|flashinfer_b12x)$ ]] || die "NVFP4_MLP_BACKEND must be auto, flashinfer_cutlass or flashinfer_b12x"
 [[ "$NVFP4_W4A16_BACKEND" =~ ^(auto|marlin|humming)$ ]] || die "NVFP4_W4A16_BACKEND must be auto, marlin or humming"
 [[ "$GLP_STEERING" =~ ^[01]$ ]] || die "GLP_STEERING must be 0 or 1"
@@ -152,8 +154,10 @@ DOCKER_ENV=()
 
 if [[ "$GLP_STEERING" == "1" ]]; then
   DOCKER_VOLUMES+=(-v "$GLP_VECTOR_PATH:/models/glp.gguf:ro")
+  _GLP_CACHE="/root/.cache/vllm-glp"
+  [[ "$SM120_FUSIONS" == "0" ]] && _GLP_CACHE="/root/.cache/vllm-glp-nofuse"
   DOCKER_ENV+=(
-    -e VLLM_CACHE_ROOT=/root/.cache/vllm-glp
+    -e VLLM_CACHE_ROOT="$_GLP_CACHE"
     -e VLLM_MUSE_GLP_PATH=/models/glp.gguf
   )
   if [[ -n "$GLP_ALPHA" ]]; then
@@ -162,6 +166,9 @@ if [[ "$GLP_STEERING" == "1" ]]; then
   if [[ -n "$GLP_LAYERS" ]]; then
     DOCKER_ENV+=(-e VLLM_MUSE_GLP_LAYERS="$GLP_LAYERS")
   fi
+elif [[ "$SM120_FUSIONS" == "0" ]]; then
+  # Isolate the AOT compile cache when toggling compile-time fusion branches.
+  DOCKER_ENV+=(-e VLLM_CACHE_ROOT=/root/.cache/vllm-nofuse)
 fi
 
 DFLASH_TOKENS="${DFLASH_TOKENS:-15}"
@@ -192,5 +199,6 @@ exec docker run --rm --name "muse-glimmer-1.5-$PORT-$$" \
   -e VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS="$NVFP4_SPLIT_KV_MIN_TOKENS" \
   -e VLLM_MUSE_NVFP4_NATIVE_PREFILL="$NVFP4_NATIVE_PREFILL" \
   -e VLLM_MUSE_SPLIT_SWA="$SPLIT_SWA" \
+  -e VLLM_MUSE_SM120_FUSIONS="$SM120_FUSIONS" \
   "${DOCKER_ENV[@]}" \
   "$IMAGE" "${ARGS[@]}"

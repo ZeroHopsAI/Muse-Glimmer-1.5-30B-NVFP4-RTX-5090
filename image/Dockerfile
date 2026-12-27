@@ -15,6 +15,9 @@ COPY muse_sm120_nvfp4_prefill.py /tmp/muse_sm120_nvfp4_prefill.py
 COPY patch_sm120_nvfp4_prefill.py /tmp/patch_sm120_nvfp4_prefill.py
 COPY muse_glp.py /tmp/muse_glp.py
 COPY patch_muse_glp.py /tmp/patch_muse_glp.py
+COPY muse_sm120_fusions.cu /tmp/muse_sm120_fusions.cu
+COPY muse_sm120_fusions.py /tmp/muse_sm120_fusions.py
+COPY patch_sm120_fusions.py /tmp/patch_sm120_fusions.py
 RUN set -eux; \
     SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
     python3 -I /tmp/patch_nvfp4_kv_page.py; \
@@ -23,6 +26,11 @@ RUN set -eux; \
     python3 -I /tmp/patch_muse_fusions.py; \
     mv /tmp/muse_glp.py "${SITE_PACKAGES}/vllm/model_executor/models/"; \
     python3 -I /tmp/patch_muse_glp.py; \
+    nvcc -O3 -std=c++20 -shared -Xcompiler -fPIC \
+      -gencode arch=compute_120a,code=sm_120a \
+      /tmp/muse_sm120_fusions.cu -o /usr/local/lib/libmuse_sm120_fusions.so; \
+    mv /tmp/muse_sm120_fusions.py "${SITE_PACKAGES}/vllm/model_executor/models/"; \
+    python3 -I /tmp/patch_sm120_fusions.py; \
     mv /tmp/muse_scheduler.py "${SITE_PACKAGES}/vllm/v1/core/sched/"; \
     mv /tmp/muse_token_cache.py "${SITE_PACKAGES}/vllm/renderers/"; \
     python3 -I /tmp/patch_muse_token_cache.py; \
@@ -37,9 +45,11 @@ RUN set -eux; \
     python3 -m py_compile \
       "${SITE_PACKAGES}/vllm/model_executor/models/muse_glimmer.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/muse_glp.py" \
+      "${SITE_PACKAGES}/vllm/model_executor/models/muse_sm120_fusions.py" \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/model_runner.py" \
       "${SITE_PACKAGES}/vllm/v1/engine/input_processor.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/qwen3_dflash.py" \
+      "${SITE_PACKAGES}/vllm/models/common/ops/draft_context_kv.py" \
       "${SITE_PACKAGES}/vllm/v1/core/kv_cache_planning.py" \
       "${SITE_PACKAGES}/vllm/v1/core/sched/muse_scheduler.py" \
       "${SITE_PACKAGES}/vllm/renderers/muse_token_cache.py" \
@@ -58,4 +68,4 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/v1/attention/backends/muse_sm120_nvfp4_prefill.py" \
       "${SITE_PACKAGES}/flashinfer/prefill.py" \
       "${SITE_PACKAGES}/flashinfer/xqa.py"; \
-    rm -f /tmp/patch_*.py /tmp/sm120_nvfp4_prefill.cu
+    rm -f /tmp/patch_*.py /tmp/sm120_nvfp4_prefill.cu /tmp/muse_sm120_fusions.cu

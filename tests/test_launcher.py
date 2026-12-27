@@ -72,6 +72,7 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS=0", args)
         self.assertIn("VLLM_MUSE_NVFP4_NATIVE_PREFILL=2", args)
         self.assertIn("VLLM_MUSE_SPLIT_SWA=0", args)
+        self.assertIn("VLLM_MUSE_SM120_FUSIONS=1", args)
         self.assertFalse(any(a.startswith("VLLM_MUSE_GLP_") for a in args))
         self.assertFalse(any(a.startswith("VLLM_CACHE_ROOT=") for a in args))
         self.assertEqual(sum(v.endswith(":ro") for v in args), 2)
@@ -129,6 +130,10 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("VLLM_MUSE_NVFP4_NATIVE_PREFILL=0", self.launch(NVFP4_NATIVE_PREFILL="0"))
         self.assertIn("VLLM_MUSE_SPLIT_SWA=1", self.launch(SPLIT_SWA="1"))
         self.launch(fail="SPLIT_SWA", SPLIT_SWA="2")
+        nofuse = self.launch(SM120_FUSIONS="0")
+        self.assertIn("VLLM_MUSE_SM120_FUSIONS=0", nofuse)
+        self.assertIn("VLLM_CACHE_ROOT=/root/.cache/vllm-nofuse", nofuse)
+        self.launch(fail="SM120_FUSIONS", SM120_FUSIONS="2")
         self.assertIn("VLLM_MUSE_NVFP4_NATIVE_PREFILL=1", self.launch(NVFP4_NATIVE_PREFILL="1"))
         for value in ("-1", "3", "on", "02"):
             self.launch(fail="NVFP4_NATIVE_PREFILL", NVFP4_NATIVE_PREFILL=value)

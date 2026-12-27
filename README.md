@@ -10,28 +10,32 @@ on one 32 GB RTX 5090 with the full **1,048,576-token (1M) context**, NVFP4 glob
 BF16 SWA/drafter KV cache, DFlash-2 speculative decoding, reasoning, tool calling,
 structured outputs, and image vision.
 
-Recipe v5 runs the published ModelOpt NVFP4/W4A16/MXFP8 checkpoints without
+Recipe v6 runs the published ModelOpt NVFP4/W4A16/MXFP8 checkpoints without
 requantization. The pinned [December 22 nightly](https://github.com/vllm-project/vllm/commit/fc6955592016cc3ab267446c9613936ef35e7823)
 includes [native Glimmer 1.5 support](https://github.com/vllm-project/vllm/pull/75696),
 [fused vision normalization](https://github.com/vllm-project/vllm/pull/76099) and
 [hybrid cache eviction fixes](https://github.com/vllm-project/vllm/pull/63851).
 Local [patches](image/) preserve the 1M context on 32 GB, accelerate prefill,
-and handle streaming, tool calls and structured answers.
+add bit-faithful SM120 target fusions (sandwich `GemmaRMSNorm` + NVFP4
+activation quant, fused QK-norm/RoPE/KV-cache insert) and exact-scale fused
+DFlash-2 context K/V projections, and handle streaming, tool calls and
+structured answers.
 
 | | Default configuration |
 | --- | --- |
 | Engine | vLLM `0.36.0rc1.dev564+gfc6955592`, CUDA 13.2, FlashInfer `0.7.7` |
 | Checkpoints | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (17.43 GB) + `-assistant` DFlash-2 drafter (1.87 GB) |
-| Context & KV cache | **1,048,576** max context, **1,876,190** GPU KV tokens (8.07 GiB after warmup), NVFP4 global + BF16 SWA/drafter (`BLNHC`, 64-token prefix blocks) |
-| Single-stream decode (512 tokens, greedy) | **178 tok/s** prose, **413 tok/s** reasoning, **337 tok/s** code (13.65–13.75 ms/step) |
-| Single-stream code (`T=1.0`) | **316 tok/s** median over two runs (313–319 tok/s) |
-| Cold prefill | **340 ms** at 4,096 tokens, **2.90 s** at 32,768, **38.45 s** at 262,144, **352.6 s** at 1,047,936 |
-| Concurrency | 4 scheduler slots, **903 tok/s** aggregate including prefill, **251 tok/s** per stream during decode at `C=4` |
+| Context & KV cache | **1,048,576** max context, **1,885,269** GPU KV tokens, NVFP4 global + BF16 SWA/drafter (`BLNHC`, 64-token prefix blocks) |
+| Single-stream decode (512 tokens, greedy) | **184 tok/s** prose, **438 tok/s** reasoning, **377 tok/s** code (**13.03–13.12 ms/step**, -4.5% vs v5) |
+| Single-stream code (`T=1.0`) | **293–336 tok/s** (`13.11 ms/step`, 3 repeats) |
+| Cold prefill | **343 ms** at 4,096 tokens, **2.96 s** at 32,768, **11.41 s** at 105,000, **37.83 s** at 262,144 |
+| Concurrency | 4 scheduler slots, **916 tok/s** aggregate including prefill, **244 tok/s** per stream during decode at `C=4` (**15.85 ms/step**, -3.8% vs v5) |
 | Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), tool calls, `json_schema`, prefix caching, image vision (up to 4 images/prompt), optional GLP steering (`GLP_STEERING=1`) |
-| Startup | 57 s to readiness with compiled graphs cached |
+| Startup | 56 s to readiness (32.9 s worker startup) with compiled graphs cached |
 
-See the [v5 comparison](docs/v5.md) for the test conditions, long-context
-results and reasoning reproducibility limits.
+See the [v6 comparison](docs/v6.md) (and earlier [v5 notes](docs/v5.md)) for
+the paired benchmark results, precision/holdout audits, and reproducibility
+limits.
 
 ## Requirements
 
@@ -62,12 +66,11 @@ curl http://127.0.0.1:8032/v1/chat/completions -H 'Content-Type: application/jso
 `systemd`. Weights download to `~/models/meta-models/` unless `MODEL_ROOT`,
 `MODEL_DIR`, or `DRAFT_DIR` is overridden.
 
-**Upgrading to v5.** Run `./install.sh` to fetch the new base and build the
-`:v5` image. It reuses verified checkpoints and keeps the v4 `:pr75696` image
-available. Restart the server after installation. To roll back, run the v4
-launcher and configuration from the earlier checkout with its original image.
-See [validation](docs/validation.md) for local
-weight checks, API replay and benchmarks.
+**Upgrading to v6.** Run `./install.sh` to build the `:v6` image from the
+same pinned base. It reuses verified checkpoints and keeps the `:v5` image
+available for rollback. Restart the server after installation.
+See [validation](docs/validation.md) for local weight checks, API replay and
+benchmarks.
 
 ## Configuration
 
@@ -87,6 +90,7 @@ Override via environment variables before calling `serve.sh` or `start.sh`:
 | `PROMPT_TOKEN_CACHE` | `1` | Reuse token IDs of the unchanged part of long prompts across requests. `0` tokenizes every prompt in full ([measurements](docs/experiments.md#follow-up-turns-on-long-prompts)) |
 | `NVFP4_NATIVE_PREFILL` | `2` | Global-layer NVFP4 prefill kernel on SM120. `2` (default): 2-pass residual NVFP4 `Q·Kᵀ` + FP8→FP16 `P·V` with built-in split-KV (v4 measured 1.43× at 262K and 1.76× at 1M). `1`: 1-pass NVFP4 `Q` (v4 measured 1.50× at 262K and 1.92× at 1M, with PPL/schema drift). `0`: stock FlashInfer FA2 BF16 dequantization path ([measurements](docs/experiments.md#native-sm120-nvfp4-prefill)) |
 | `SPLIT_SWA` | `0` | Set to `1` to try the experimental SM120 split-KV attention kernel on BF16 sliding-window layers for short queries. Changes rounding. See [measurements](docs/v5.md). |
+| `SM120_FUSIONS` | `1` | Enable bit-faithful SM120 CUDA fusions for sandwich `GemmaRMSNorm` (+ NVFP4 activation quant) and QK-norm/RoPE/KV-cache insert. Set to `0` to fall back to stock Inductor ops (automatically isolates `VLLM_CACHE_ROOT`). See [v6 measurements](docs/v6.md). |
 | `NVFP4_SPLIT_KV_MIN_TOKENS` | `0` | Only applies when `NVFP4_NATIVE_PREFILL=0`. Set to `8192` to enable FlashInfer split-KV for short prompt tails on contexts of at least that many tokens. Cuts follow-up TTFT about 5x at 262K; outputs differ from unsplit at BF16 rounding ([measurements](docs/experiments.md#short-tails-on-deep-context)) |
 | `PREFILL_YIELD` | `off` | Set to `short` to let waiting requests and ongoing replies make progress during long prefills |
 | `PREFIX_CACHE_RETENTION_INTERVAL` | `0` | Save sliding-window cache checkpoints every N prompt tokens for edits. Use multiples of 64 with this recipe |
