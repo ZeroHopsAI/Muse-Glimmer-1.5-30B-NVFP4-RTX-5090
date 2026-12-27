@@ -30,7 +30,7 @@ structured answers.
 | Single-stream code (`T=1.0`) | **293–336 tok/s** (`13.11 ms/step`, 3 repeats) |
 | Cold prefill | **343 ms** at 4,096 tokens, **2.96 s** at 32,768, **11.41 s** at 105,000, **37.83 s** at 262,144 |
 | Concurrency | 4 scheduler slots, **916 tok/s** aggregate including prefill, **244 tok/s** per stream during decode at `C=4` (**15.85 ms/step**, -3.8% vs v5) |
-| Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), tool calls, `json_schema`, prefix caching, image vision (up to 4 images/prompt), optional GLP steering (`GLP_STEERING=1`) |
+| Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), tool calls, `json_schema`, prefix caching, image vision, optional GLP steering (`GLP_STEERING=1`) |
 | Startup | 56 s to readiness (32.9 s worker startup) with compiled graphs cached |
 
 See the [v6 comparison](docs/v6.md) (and earlier [v5 notes](docs/v5.md)) for
@@ -98,7 +98,7 @@ Override via environment variables before calling `serve.sh` or `start.sh`:
 | `GPU_UTIL` | `0.95` | `--gpu-memory-utilization` |
 | `KV_CACHE_DTYPE` | `nvfp4` | Global-layer KV cache format (`nvfp4` or `auto` for BF16) |
 | `DFLASH_TOKENS` | `15` | DFlash-2 draft length (`0` disables speculative decoding) |
-| `LIMIT_MM_PER_PROMPT` | `{"image":4,"video":0}` | Multimodal limits (video disabled by default on 32 GB VRAM) |
+| `LIMIT_MM_PER_PROMPT` | `{"video":0}` | Multimodal limits (uses vLLM's 999-image default; video disabled by default on 32 GB VRAM) |
 | `TEXT_ONLY` | `0` | Set to `1` to skip the vision tower for pure text workloads |
 | `GLP_STEERING` | `0` | Set to `1` to enable optional post-layer projective steering with [msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP](https://huggingface.co/msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP) (auto-downloads on first use with `HF_TOKEN`) |
 | `GLP_VECTOR` | `""` | Path to a local GLP `.gguf` control vector (implicitly enables `GLP_STEERING=1` unless `GLP_STEERING=0` is set) |
@@ -186,7 +186,7 @@ See [the kernel measurements and precision audit](docs/experiments.md#native-sm1
 - **Sampling.** Meta recommends `temperature: 1.0`, `top_p: 0.95`, and `top_k: 64`.
 - **Reasoning.** Parsed into `message.reasoning` with `usage.completion_tokens_details.reasoning_tokens` populated. Supports `reasoning_effort` (`low`, `medium`, `high`, `xhigh`) and Anthropic `/v1/messages` `thinking.budget_tokens` (`>=1024`).
 - **Structured outputs & tools.** Supports OpenAI `tools` and `response_format: {"type": "json_schema", ...}` alongside reasoning.
-- **Vision.** Supports `image_url` inputs (up to 4 images per prompt). Set `TEXT_ONLY=1` if you don't need vision.
+- **Vision.** Supports multi-image `image_url` inputs. Set `TEXT_ONLY=1` if you don't need vision.
 - **Metrics.** Responses include `metrics` (`time_to_first_token_ms`, `mean_itl_ms`, `speculative_decoding`) and `usage.prompt_tokens_details.cached_tokens`. Pure decode speed is `1000 / mean_itl_ms`.
 
 ## Benchmarks

@@ -139,7 +139,7 @@ fi
 if [[ "$TEXT_ONLY" == "1" ]]; then
   ARGS+=(--language-model-only)
 else
-  DEFAULT_MM_LIMIT='{"image":4,"video":0}'
+  DEFAULT_MM_LIMIT='{"video":0}'
   ARGS+=(--limit-mm-per-prompt "${LIMIT_MM_PER_PROMPT:-$DEFAULT_MM_LIMIT}")
   if [[ "$SKIP_MM_PROFILING" == "1" ]]; then
     ARGS+=(--skip-mm-profiling)

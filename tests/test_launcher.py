@@ -78,6 +78,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(sum(v.endswith(":ro") for v in args), 2)
         for flag, value in [("--sse-keep-alive-interval", "15"), ("--kv-cache-dtype", "nvfp4"),
                             ("--kv-cache-dtype-skip-layers", "sliding_window"),
+                            ("--limit-mm-per-prompt", '{"video":0}'),
                             ("--max-model-len", "1048576"), ("--max-num-batched-tokens", "4032")]:
             self.assertEqual(args[args.index(flag) + 1], value)
         spec = json.loads(args[args.index("--speculative-config") + 1])
