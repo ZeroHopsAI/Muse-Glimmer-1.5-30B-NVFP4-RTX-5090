@@ -16,7 +16,7 @@ SM120 target fusions cut decode step latency by **4.5% at C=1** and **3.8% at C=
 versus v5, with zero capability regressions in the audit.
 See the [v6 results](docs/v6.md), [upgrade steps](#upgrading), and [changelog](CHANGELOG.md).
 
-## At a glance
+## Overview
 
 | | Default (`v6`) |
 | --- | --- |
