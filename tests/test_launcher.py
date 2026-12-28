@@ -66,6 +66,7 @@ class LauncherTests(unittest.TestCase):
         args = self.launch()
         self.assertNotIn("--scheduler-cls", args)
         self.assertNotIn("--kernel-config", args)
+        self.assertNotIn("--enable-force-include-usage", args)
         self.assertIn("CUDA_CACHE_PATH=/root/.cache/nv-compute", args)
         self.assertIn("CUDA_CACHE_MAXSIZE=4294967296", args)
         self.assertIn("VLLM_MUSE_PROMPT_TOKEN_CACHE=1", args)
@@ -140,6 +141,8 @@ class LauncherTests(unittest.TestCase):
             self.launch(fail="NVFP4_NATIVE_PREFILL", NVFP4_NATIVE_PREFILL=value)
         for value in ("0.1", "-1", "nan"):
             self.launch(fail="SSE_KEEP_ALIVE_INTERVAL", SSE_KEEP_ALIVE_INTERVAL=value)
+        self.assertIn("--enable-force-include-usage", self.launch(FORCE_INCLUDE_USAGE="1"))
+        self.launch(fail="FORCE_INCLUDE_USAGE", FORCE_INCLUDE_USAGE="yes")
 
     def test_prefix_cache_retention_interval(self):
         flag = "--prefix-cache-retention-interval"

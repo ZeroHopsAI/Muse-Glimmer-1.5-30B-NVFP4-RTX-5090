@@ -7,6 +7,7 @@ SERVED_MODEL_ID="${SERVED_MODEL_ID:-$MODEL_ID}"
 GPU="${GPU_UUID:-${GPU:-0}}"
 BIND_ADDRESS="${BIND_ADDRESS:-127.0.0.1}"
 SSE_KEEP_ALIVE_INTERVAL="${SSE_KEEP_ALIVE_INTERVAL:-15}"
+FORCE_INCLUDE_USAGE="${FORCE_INCLUDE_USAGE:-0}"
 PREFIX_CACHE_RETENTION_INTERVAL="${PREFIX_CACHE_RETENTION_INTERVAL:-0}"
 PROMPT_TOKEN_CACHE="${PROMPT_TOKEN_CACHE:-1}"
 NVFP4_SPLIT_KV_MIN_TOKENS="${NVFP4_SPLIT_KV_MIN_TOKENS:-0}"
@@ -24,6 +25,7 @@ die() { echo "[muse-glimmer] $*" >&2; exit 1; }
 
 [[ "$GPU" != *,* ]] || die "Serve on exactly one GPU"
 [[ "$SSE_KEEP_ALIVE_INTERVAL" =~ ^[0-9]+$ ]] || die "SSE_KEEP_ALIVE_INTERVAL must be a non-negative integer in seconds"
+[[ "$FORCE_INCLUDE_USAGE" =~ ^[01]$ ]] || die "FORCE_INCLUDE_USAGE must be 0 or 1"
 [[ "$PROMPT_TOKEN_CACHE" =~ ^[01]$ ]] || die "PROMPT_TOKEN_CACHE must be 0 or 1"
 [[ "$NVFP4_SPLIT_KV_MIN_TOKENS" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "NVFP4_SPLIT_KV_MIN_TOKENS must be an integer from 0 to 9999999"
 [[ "$NVFP4_NATIVE_PREFILL" =~ ^[012]$ ]] || die "NVFP4_NATIVE_PREFILL must be 0, 1, or 2"
@@ -134,6 +136,10 @@ fi
 
 if [[ "$PREFIX_CACHE_RETENTION_INTERVAL" =~ [1-9] ]]; then
   ARGS+=(--prefix-cache-retention-interval "$PREFIX_CACHE_RETENTION_INTERVAL")
+fi
+
+if [[ "$FORCE_INCLUDE_USAGE" == "1" ]]; then
+  ARGS+=(--enable-force-include-usage)
 fi
 
 if [[ "$TEXT_ONLY" == "1" ]]; then

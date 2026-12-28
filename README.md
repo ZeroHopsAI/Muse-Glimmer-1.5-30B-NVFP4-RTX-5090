@@ -95,6 +95,7 @@ Override via environment variables before calling `serve.sh` or `start.sh`:
 | `PREFILL_YIELD` | `off` | Set to `short` to let waiting requests and ongoing replies make progress during long prefills |
 | `PREFIX_CACHE_RETENTION_INTERVAL` | `0` | Save sliding-window cache checkpoints every N prompt tokens for edits. Use multiples of 64 with this recipe |
 | `SSE_KEEP_ALIVE_INTERVAL` | `15` | Seconds of silence before a streaming keep-alive comment on OpenAI chat and Anthropic Messages (`0` disables) |
+| `FORCE_INCLUDE_USAGE` | `0` | Set to `1` to pass `--enable-force-include-usage` so streaming responses always emit token usage chunks even when the client omits `stream_options.include_usage` |
 | `GPU_UTIL` | `0.95` | `--gpu-memory-utilization` |
 | `KV_CACHE_DTYPE` | `nvfp4` | Global-layer KV cache format (`nvfp4` or `auto` for BF16) |
 | `DFLASH_TOKENS` | `15` | DFlash-2 draft length (`0` disables speculative decoding) |
