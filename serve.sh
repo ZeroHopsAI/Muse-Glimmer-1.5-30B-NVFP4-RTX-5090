@@ -8,6 +8,9 @@ GPU="${GPU_UUID:-${GPU:-0}}"
 BIND_ADDRESS="${BIND_ADDRESS:-127.0.0.1}"
 SSE_KEEP_ALIVE_INTERVAL="${SSE_KEEP_ALIVE_INTERVAL:-15}"
 FORCE_INCLUDE_USAGE="${FORCE_INCLUDE_USAGE:-0}"
+CHAT_DATE="${CHAT_DATE:-}"
+PIN_CHAT_DATE="${PIN_CHAT_DATE:-${CHAT_DATE:+1}}"
+PIN_CHAT_DATE="${PIN_CHAT_DATE:-0}"
 PREFIX_CACHE_RETENTION_INTERVAL="${PREFIX_CACHE_RETENTION_INTERVAL:-0}"
 PROMPT_TOKEN_CACHE="${PROMPT_TOKEN_CACHE:-1}"
 NVFP4_SPLIT_KV_MIN_TOKENS="${NVFP4_SPLIT_KV_MIN_TOKENS:-0}"
@@ -26,6 +29,13 @@ die() { echo "[muse-glimmer] $*" >&2; exit 1; }
 [[ "$GPU" != *,* ]] || die "Serve on exactly one GPU"
 [[ "$SSE_KEEP_ALIVE_INTERVAL" =~ ^[0-9]+$ ]] || die "SSE_KEEP_ALIVE_INTERVAL must be a non-negative integer in seconds"
 [[ "$FORCE_INCLUDE_USAGE" =~ ^[01]$ ]] || die "FORCE_INCLUDE_USAGE must be 0 or 1"
+[[ "$PIN_CHAT_DATE" =~ ^[01]$ ]] || die "PIN_CHAT_DATE must be 0 or 1"
+if [[ "$PIN_CHAT_DATE" == "1" ]]; then
+  CHAT_DATE="${CHAT_DATE:-$(date +%Y-%m-%d)}"
+  [[ "$CHAT_DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && "$CHAT_DATE" != 0000-* &&
+     "$(date -u -d "$CHAT_DATE" +%Y-%m-%d 2>/dev/null)" == "$CHAT_DATE" ]] \
+    || die "CHAT_DATE must be a valid calendar date in YYYY-MM-DD format"
+fi
 [[ "$PROMPT_TOKEN_CACHE" =~ ^[01]$ ]] || die "PROMPT_TOKEN_CACHE must be 0 or 1"
 [[ "$NVFP4_SPLIT_KV_MIN_TOKENS" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "NVFP4_SPLIT_KV_MIN_TOKENS must be an integer from 0 to 9999999"
 [[ "$NVFP4_NATIVE_PREFILL" =~ ^[012]$ ]] || die "NVFP4_NATIVE_PREFILL must be 0, 1, or 2"
@@ -140,6 +150,10 @@ fi
 
 if [[ "$FORCE_INCLUDE_USAGE" == "1" ]]; then
   ARGS+=(--enable-force-include-usage)
+fi
+
+if [[ "$PIN_CHAT_DATE" == "1" ]]; then
+  ARGS+=(--default-chat-template-kwargs "{\"current_date\":\"$CHAT_DATE\"}")
 fi
 
 if [[ "$TEXT_ONLY" == "1" ]]; then

@@ -96,6 +96,8 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 | `PROMPT_TOKEN_CACHE` | `1` | Reuse token IDs for unchanged prompt prefixes |
 | `SSE_KEEP_ALIVE_INTERVAL` | `15` | Seconds of silence before a keep-alive comment (`0` disables) |
 | `FORCE_INCLUDE_USAGE` | `0` | `1` passes `--enable-force-include-usage` |
+| `PIN_CHAT_DATE` | `0` | `1` pins the chat template date at launch. Setting `CHAT_DATE` implies `1` unless explicitly disabled. |
+| `CHAT_DATE` | unset | Pin a specific calendar date (`YYYY-MM-DD`). If unset, pinning uses the host's local date at launch. |
 | `LIMIT_MM_PER_PROMPT` | `{"video":0}` | Video disabled. Uses vLLM's 999-image default. |
 | `TEXT_ONLY` | `0` | `1` skips the vision tower |
 | `GLP_STEERING` / `GLP_VECTOR` | `0` / unset | Enable steering or use a local GGUF vector |
@@ -112,6 +114,12 @@ Interactive replies can finish sooner while long prefills take longer.
 `PREFIX_CACHE_RETENTION_INTERVAL=8192` saves SWA checkpoints for edits within a
 cached document. Checkpoints consume cache capacity. Appends already reuse matching
 prefixes with defaults.
+
+`PIN_CHAT_DATE=1 ./start.sh` keeps the date in the default system prompt stable
+across midnight so long prompts can keep reusing their cached prefixes. A
+long-running server continues to report the pinned date. OpenAI chat requests
+can override it with `chat_template_kwargs.current_date`, which changes the
+prompt prefix if the date differs.
 
 ### Optional GLP activation steering
 

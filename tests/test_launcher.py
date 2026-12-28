@@ -3,6 +3,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -143,6 +144,27 @@ class LauncherTests(unittest.TestCase):
             self.launch(fail="SSE_KEEP_ALIVE_INTERVAL", SSE_KEEP_ALIVE_INTERVAL=value)
         self.assertIn("--enable-force-include-usage", self.launch(FORCE_INCLUDE_USAGE="1"))
         self.launch(fail="FORCE_INCLUDE_USAGE", FORCE_INCLUDE_USAGE="yes")
+
+    def test_pin_chat_date(self):
+        flag = "--default-chat-template-kwargs"
+        self.assertNotIn(flag, self.launch())
+        self.assertNotIn(flag, self.launch(PIN_CHAT_DATE="0"))
+        self.assertNotIn(flag, self.launch(PIN_CHAT_DATE="0", CHAT_DATE="2026-12-28"))
+
+        before_launch = date.today().isoformat()
+        args = self.launch(PIN_CHAT_DATE="1")
+        self.assertIn(json.loads(args[args.index(flag) + 1]),
+                      ({"current_date": before_launch}, {"current_date": date.today().isoformat()}))
+        for options in ({}, {"PIN_CHAT_DATE": "1"}):
+            args = self.launch(CHAT_DATE="2026-12-28", **options)
+            self.assertEqual(json.loads(args[args.index(flag) + 1]), {"current_date": "2026-12-28"})
+
+    def test_rejects_invalid_chat_date_options(self):
+        self.launch(fail="PIN_CHAT_DATE must be 0 or 1", PIN_CHAT_DATE="yes", CHAT_DATE="2026-12-28")
+        for value in ("2026-2-03", "2026-02-30", "2026-02-29", "0000-01-01", '2026-12-28"'):
+            with self.subTest(value=value):
+                self.launch(fail="CHAT_DATE must be a valid calendar date in YYYY-MM-DD format",
+                            CHAT_DATE=value)
 
     def test_prefix_cache_retention_interval(self):
         flag = "--prefix-cache-retention-interval"
