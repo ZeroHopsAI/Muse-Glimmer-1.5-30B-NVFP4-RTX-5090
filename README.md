@@ -175,8 +175,7 @@ See [validation](docs/validation.md) for benchmark commands, streaming and visio
 
 ## License
 
-Scripts and packaging use the [MIT license](LICENSE). Muse Glimmer weights and
-upstream vLLM patches use Apache 2.0, including the optional
-[split-KV kernel](image/sm120_swa_splitkv.py) under
-[Apache 2.0](image/LICENSE-Apache-2.0). See [CREDITS.md](CREDITS.md) for
-upstream projects and attributions.
+The recipe uses the [Apache License 2.0](LICENSE).
+Muse Glimmer weights and upstream vLLM patches, including the optional
+[split-KV kernel](image/sm120_swa_splitkv.py), also use [Apache 2.0](image/LICENSE-Apache-2.0).
+See [CREDITS.md](CREDITS.md) for upstream projects and attributions.
