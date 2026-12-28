@@ -64,6 +64,9 @@ or report-writing errors.
 
 ## Run the benchmark
 
+See the [v6 results](v6.md) for the paired comparison and built-image checks.
+Earlier scheduler, cache and prefill measurements are in [experiments](../EXPERIMENTS.md).
+
 ```bash
 python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
   --output "$REPORTS/benchmark.json"

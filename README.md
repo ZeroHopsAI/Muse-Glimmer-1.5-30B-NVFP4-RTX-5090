@@ -5,50 +5,42 @@
 # Muse Glimmer 1.5 30B NVFP4 on a single RTX 5090
 
 Serve [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
-with its [DFlash-2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
-on one 32 GB RTX 5090 with the full **1,048,576-token (1M) context**, NVFP4 global +
-BF16 SWA/drafter KV cache, DFlash-2 speculative decoding, reasoning, tool calling,
-structured outputs, and image vision.
+and its [DFlash-2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
+on one 32 GB RTX 5090 with the full **1,048,576-token (1M) context**, NVFP4 global KV,
+BF16 sliding-window attention (SWA) and drafter KV, and DFlash-2 speculative decoding.
+The recipe runs the published ModelOpt NVFP4/W4A16/MXFP8 checkpoints without
+requantization and supports reasoning, tools, structured outputs, and image vision.
 
-Recipe v6 runs the published ModelOpt NVFP4/W4A16/MXFP8 checkpoints without
-requantization. The pinned [December 22 nightly](https://github.com/vllm-project/vllm/commit/fc6955592016cc3ab267446c9613936ef35e7823)
-includes [native Glimmer 1.5 support](https://github.com/vllm-project/vllm/pull/75696),
-[fused vision normalization](https://github.com/vllm-project/vllm/pull/76099) and
-[hybrid cache eviction fixes](https://github.com/vllm-project/vllm/pull/63851).
-Local [patches](image/) preserve the 1M context on 32 GB, accelerate prefill,
-add bit-faithful SM120 target fusions (sandwich `GemmaRMSNorm` + NVFP4
-activation quant, fused QK-norm/RoPE/KV-cache insert) and exact-scale fused
-DFlash-2 context K/V projections, and handle streaming, tool calls and
-structured answers.
+**v6 is the default.** Exact-scale fused DFlash-2 context K/V and bit-faithful
+SM120 target fusions cut decode step latency by **4.5% at C=1** and **3.8% at C=4**
+versus v5, with zero capability regressions in the audit.
+See the [v6 results](docs/v6.md), [upgrade steps](#upgrading), and [changelog](CHANGELOG.md).
 
-| | Default configuration |
+## At a glance
+
+| | Default (`v6`) |
 | --- | --- |
 | Engine | vLLM `0.36.0rc1.dev564+gfc6955592`, CUDA 13.2, FlashInfer `0.7.7` |
-| Checkpoints | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (17.43 GB) + `-assistant` DFlash-2 drafter (1.87 GB) |
+| Checkpoint | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (17.43 GB) + `-assistant` DFlash-2 drafter (1.87 GB) |
 | Context & KV cache | **1,048,576** max context, **1,885,269** GPU KV tokens, NVFP4 global + BF16 SWA/drafter (`BLNHC`, 64-token prefix blocks) |
-| Single-stream decode (512 tokens, greedy) | **184 tok/s** prose, **438 tok/s** reasoning, **377 tok/s** code (**13.03–13.12 ms/step**, -4.5% vs v5) |
-| Single-stream code (`T=1.0`) | **293–336 tok/s** (`13.11 ms/step`, 3 repeats) |
-| Cold prefill | **343 ms** at 4,096 tokens, **2.96 s** at 32,768, **11.41 s** at 105,000, **37.83 s** at 262,144 |
-| Concurrency | 4 scheduler slots, **916 tok/s** aggregate including prefill, **244 tok/s** per stream during decode at `C=4` (**15.85 ms/step**, -3.8% vs v5) |
-| Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), tool calls, `json_schema`, prefix caching, image vision, optional GLP steering (`GLP_STEERING=1`) |
-| Startup | 56 s to readiness (32.9 s worker startup) with compiled graphs cached |
-
-See the [v6 comparison](docs/v6.md) (and earlier [v5 notes](docs/v5.md)) for
-the paired benchmark results, precision/holdout audits, and reproducibility
-limits.
+| Single-stream decode | **184 tok/s** prose, **377 tok/s** code, **438 tok/s** reasoning (built `:v6`, `C=1`, greedy, 512 tokens, **13.03–13.12 ms/step**) |
+| Cold prefill | **343 ms** at 4K and **2.96 s** at 32K (paired A/B). **11.41 s** at 105K and **37.83 s** at 262K (built `:v6` recall). |
+| Concurrency | 4 scheduler slots, **916 tok/s** aggregate wall, **244 tok/s** per stream (built `:v6`, `C=4`, greedy, **15.85 ms/step**) |
+| Startup & VRAM | **56 s** warm startup with compiled graphs cached (32.9 s worker startup, paired A/B). Requires 30,000 MiB free VRAM. |
+| Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), tools, `json_schema`, prefix caching, image vision, optional GLP steering (`GLP_STEERING=1`) |
 
 ## Requirements
 
-- One dedicated 32 GB NVIDIA Blackwell GPU (RTX 5090, SM120; tested on driver `595.112.07`, CUDA 13.2). `serve.sh` waits for `30,000 MiB` free VRAM.
-- Docker with the NVIDIA Container Toolkit (`docker run --gpus`).
-- GNU `sha256sum` to verify the pinned weights, tokenizer, template and configuration.
-- About 20 GB of disk for the model + drafter weights and 25 GB for the Docker image and compile cache.
+- One 32 GB RTX 5090 (SM120), tested on driver `595.112.07`. The launcher requires 30,000 MiB free VRAM by default.
+- Docker with the NVIDIA Container Toolkit.
+- GNU `sha256sum` to verify the pinned weights, tokenizer, template, and configuration.
+- About 20 GB for weights and 25 GB for the Docker image and compile cache.
 
 ## Quick start
 
 ```bash
-./install.sh          # pull pinned vLLM image, download + verify weights, build patched image
-./start.sh            # serve on 127.0.0.1:8032 in the background
+./install.sh
+./start.sh
 curl http://127.0.0.1:8032/v1/chat/completions -H 'Content-Type: application/json' -d '{
   "model": "muse-glimmer-1.5-30b-nvfp4",
   "messages": [{"role": "user", "content": "Explain B-trees in two sentences."}],
@@ -61,181 +53,137 @@ curl http://127.0.0.1:8032/v1/chat/completions -H 'Content-Type: application/jso
 ./stop.sh
 ```
 
-`./serve.sh` runs the same container in the foreground for supervisors such as
-`llama-swap` (see [examples/llama-swap.yaml](examples/llama-swap.yaml)) or
-`systemd`. Weights download to `~/models/meta-models/` unless `MODEL_ROOT`,
-`MODEL_DIR`, or `DRAFT_DIR` is overridden.
+`./serve.sh` runs in the foreground for supervisors such as `systemd`.
+Weights default to `~/models/meta-models/`. Set `MODEL_ROOT` to change the base directory,
+or set `MODEL_DIR` and `DRAFT_DIR` individually. Run `./scripts/verify_weights.sh`
+to check the local snapshots.
 
-**Upgrading to v6.** Run `./install.sh` to build the `:v6` image from the
-same pinned base. It reuses verified checkpoints and keeps the `:v5` image
-available for rollback. Restart the server after installation.
-See [validation](docs/validation.md) for local weight checks, API replay and
-benchmarks.
+### Upgrading
+
+Run `./install.sh` to verify and reuse existing weights and build `:v6`, then restart the server.
+To roll back, run `./stop.sh`, check out tag `v5` with `git switch --detach v5`, and run
+`./start.sh` with the `:v5` image. The launcher checks the image label against
+`RECIPE_VERSION` in `config.sh`, which is `5` at that tag.
+
+## API notes
+
+- **Sampling.** Meta recommends `temperature: 1.0`, `top_p: 0.95`, and `top_k: 64`.
+- **Reasoning.** OpenAI chat returns `message.reasoning` and `usage.completion_tokens_details.reasoning_tokens`. Set `reasoning_effort` to `low`, `medium`, `high`, or `xhigh`. Anthropic `/v1/messages` accepts `thinking.budget_tokens` of at least 1,024.
+- **Tools and structured outputs.** OpenAI chat supports `tools` and `response_format` with type `json_schema` alongside reasoning.
+- **Vision.** Pass multiple `image_url` inputs. Video is disabled by default. Set `TEXT_ONLY=1` to skip loading the vision tower.
+- **Metrics and streaming.** Responses report `metrics` (`time_to_first_token_ms`, `mean_itl_ms`, `speculative_decoding`) and `usage.prompt_tokens_details.cached_tokens`. Pure decode rate is `1000 / mean_itl_ms`. Set `SSE_KEEP_ALIVE_INTERVAL` for OpenAI chat and Anthropic Messages heartbeats. `FORCE_INCLUDE_USAGE=1` emits usage chunks in OpenAI chat streams even when the client omits `stream_options.include_usage`.
 
 ## Configuration
 
-Override via environment variables before calling `serve.sh` or `start.sh`:
+Set environment variables before running `./start.sh` or `./serve.sh`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `8032` | Host port mapped to container port `8000` |
 | `BIND_ADDRESS` | `127.0.0.1` | Host interface to bind |
-| `GPU_UUID` / `GPU` | `0` | Single GPU UUID or index |
-| `SERVED_MODEL_ID` | `muse-glimmer-1.5-30b-nvfp4` | OpenAI API `model` name |
-| `MAX_MODEL_LEN` | `1048576` | Maximum sequence length (full 1M native context) |
-| `MAX_NUM_SEQS` | `4` | Maximum concurrent sequences |
-| `MAX_NUM_BATCHED_TOKENS` | `4032` | Scheduler token budget per step. See [v5 chunk measurements](docs/v5.md#long-context-and-chunk-size). |
-| `NVFP4_MLP_BACKEND` | `auto` | Choose the W4A4 MLP backend. The pinned image selects `flashinfer_cutlass` on this 5090. Also accepts `flashinfer_b12x`. |
-| `NVFP4_W4A16_BACKEND` | `auto` | Weight-only NVFP4 linear layers, including attention and LM heads. Choose `humming` (selected automatically here) or `marlin` (v4 backend). |
-| `PROMPT_TOKEN_CACHE` | `1` | Reuse token IDs of the unchanged part of long prompts across requests. `0` tokenizes every prompt in full ([measurements](docs/experiments.md#follow-up-turns-on-long-prompts)) |
-| `NVFP4_NATIVE_PREFILL` | `2` | Global-layer NVFP4 prefill kernel on SM120. `2` (default): 2-pass residual NVFP4 `Q·Kᵀ` + FP8→FP16 `P·V` with built-in split-KV (v4 measured 1.43× at 262K and 1.76× at 1M). `1`: 1-pass NVFP4 `Q` (v4 measured 1.50× at 262K and 1.92× at 1M, with PPL/schema drift). `0`: stock FlashInfer FA2 BF16 dequantization path ([measurements](docs/experiments.md#native-sm120-nvfp4-prefill)) |
-| `SPLIT_SWA` | `0` | Set to `1` to try the experimental SM120 split-KV attention kernel on BF16 sliding-window layers for short queries. Changes rounding. See [measurements](docs/v5.md). |
-| `SM120_FUSIONS` | `1` | Enable bit-faithful SM120 CUDA fusions for sandwich `GemmaRMSNorm` (+ NVFP4 activation quant) and QK-norm/RoPE/KV-cache insert. Set to `0` to fall back to stock Inductor ops (automatically isolates `VLLM_CACHE_ROOT`). See [v6 measurements](docs/v6.md). |
-| `NVFP4_SPLIT_KV_MIN_TOKENS` | `0` | Only applies when `NVFP4_NATIVE_PREFILL=0`. Set to `8192` to enable FlashInfer split-KV for short prompt tails on contexts of at least that many tokens. Cuts follow-up TTFT about 5x at 262K; outputs differ from unsplit at BF16 rounding ([measurements](docs/experiments.md#short-tails-on-deep-context)) |
-| `PREFILL_YIELD` | `off` | Set to `short` to let waiting requests and ongoing replies make progress during long prefills |
-| `PREFIX_CACHE_RETENTION_INTERVAL` | `0` | Save sliding-window cache checkpoints every N prompt tokens for edits. Use multiples of 64 with this recipe |
-| `SSE_KEEP_ALIVE_INTERVAL` | `15` | Seconds of silence before a streaming keep-alive comment on OpenAI chat and Anthropic Messages (`0` disables) |
-| `FORCE_INCLUDE_USAGE` | `0` | Set to `1` to pass `--enable-force-include-usage` so streaming responses always emit token usage chunks even when the client omits `stream_options.include_usage` |
-| `GPU_UTIL` | `0.95` | `--gpu-memory-utilization` |
-| `KV_CACHE_DTYPE` | `nvfp4` | Global-layer KV cache format (`nvfp4` or `auto` for BF16) |
-| `DFLASH_TOKENS` | `15` | DFlash-2 draft length (`0` disables speculative decoding) |
-| `LIMIT_MM_PER_PROMPT` | `{"video":0}` | Multimodal limits (uses vLLM's 999-image default; video disabled by default on 32 GB VRAM) |
-| `TEXT_ONLY` | `0` | Set to `1` to skip the vision tower for pure text workloads |
-| `GLP_STEERING` | `0` | Set to `1` to enable optional post-layer projective steering with [msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP](https://huggingface.co/msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP) (auto-downloads on first use with `HF_TOKEN`) |
-| `GLP_VECTOR` | `""` | Path to a local GLP `.gguf` control vector (implicitly enables `GLP_STEERING=1` unless `GLP_STEERING=0` is set) |
-| `GLP_ALPHA` | *(vector default)* | Optional float override for steering strength (the pinned vector defaults to `0.9`; set `0` for a no-op check) |
-| `GLP_LAYERS` | *(vector default)* | Optional comma-separated layer IDs or `a-b` spans (e.g. `4-51`) |
+| `GPU_UUID` / `GPU` | GPU index `0` | Select one GPU. UUID takes precedence. |
+| `SERVED_MODEL_ID` | `muse-glimmer-1.5-30b-nvfp4` | API model name |
+| `MAX_MODEL_LEN` | `1048576` | Maximum sequence length |
+| `MAX_NUM_SEQS` | `4` | Concurrent scheduler slots |
+| `MAX_NUM_BATCHED_TOKENS` | `4032` | Scheduler token budget per step |
+| `KV_CACHE_DTYPE` | `nvfp4` | Global KV format (`auto` for BF16) |
+| `DFLASH_TOKENS` | `15` | Draft length (`0` disables speculative decoding) |
+| `GPU_UTIL` | `0.95` | vLLM GPU memory utilization |
+| `NVFP4_NATIVE_PREFILL` | `2` | Two-pass SM120 global prefill. Use `1` for single-pass or `0` for stock FlashInfer FA2. [Speed and precision](EXPERIMENTS.md#native-sm120-nvfp4-prefill) |
+| `SM120_FUSIONS` | `1` | Target CUDA fusions. `0` uses stock ops and a separate compile cache. |
+| `PREFILL_YIELD` | `off` | `short` lets other work progress during long prefills |
+| `PREFIX_CACHE_RETENTION_INTERVAL` | `0` | Save SWA checkpoints every N prompt tokens for edits. Use multiples of 64. |
+| `PROMPT_TOKEN_CACHE` | `1` | Reuse token IDs for unchanged prompt prefixes |
+| `SSE_KEEP_ALIVE_INTERVAL` | `15` | Seconds of silence before a keep-alive comment (`0` disables) |
+| `FORCE_INCLUDE_USAGE` | `0` | `1` passes `--enable-force-include-usage` |
+| `LIMIT_MM_PER_PROMPT` | `{"video":0}` | Video disabled. Uses vLLM's 999-image default. |
+| `TEXT_ONLY` | `0` | `1` skips the vision tower |
+| `GLP_STEERING` / `GLP_VECTOR` | `0` / unset | Enable steering or use a local GGUF vector |
+| `GLP_ALPHA` / `GLP_LAYERS` | Vector defaults | Override strength or layer IDs and ranges such as `4-51` |
 
-See [serve.sh](serve.sh) for additional KV, batching, and DFlash-2 overrides.
+See [serve.sh](serve.sh) for `NVFP4_MLP_BACKEND`, `NVFP4_W4A16_BACKEND`, `SPLIT_SWA`, `NVFP4_SPLIT_KV_MIN_TOKENS`, `MIN_FREE_MIB`, and other overrides.
 
-### Optional GLP activation steering (`GLP_STEERING=1`)
+### Interactive latency and document edits
 
-The recipe supports [msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP](https://huggingface.co/msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP)
-(a 1.28 MB weightless GLP v3 control vector over layers 4–51, default `α = 0.90`)
-without modifying the base weights. Steering is **off by default** (`GLP_STEERING=0`),
-adds zero overhead when disabled, and isolates its `torch.compile` cache under
-`/root/.cache/vllm-glp` when enabled so toggling between steered and unsteered
-runs never mixes compiled graphs.
+`PREFILL_YIELD=short ./start.sh` lets waiting requests use free slots at prefill
+boundaries and alternates up to 24 decode steps with one prefill step under overlap.
+Interactive replies can finish sooner while long prefills take longer. [Scheduler trials](EXPERIMENTS.md#where-the-time-goes)
 
-Because the control-vector repository is gated on Hugging Face, accept its
-Responsible Use Agreement first, export `HF_TOKEN` (or log in with `hf auth login`),
-and start with `GLP_STEERING=1`:
+`PREFIX_CACHE_RETENTION_INTERVAL=8192` saves SWA checkpoints for edits within a
+cached document. Checkpoints consume cache capacity. Appends already reuse matching
+prefixes with defaults. [Document-edit trials](EXPERIMENTS.md#editing-an-existing-prompt)
 
-```bash
-HF_TOKEN=hf_... GLP_STEERING=1 ./start.sh
-```
+### Optional GLP activation steering
 
-On first launch, `serve.sh` downloads the pinned snapshot into `~/models/msuiche/`
-and verifies its SHA-256 checksum; subsequent launches run fully offline. You can
-also pre-fetch it during installation via `INSTALL_GLP=1 HF_TOKEN=hf_... ./install.sh`
-or mount a local file via `GLP_VECTOR=/path/to/vector.gguf ./start.sh`.
+Accept the Responsible Use Agreement for the gated
+[msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP](https://huggingface.co/msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP)
+vector, then export `HF_TOKEN` or run `hf auth login`. Start with `GLP_STEERING=1 ./start.sh`.
+The first launch downloads and verifies the pinned 1.28 MB GLP v3 vector under
+`~/models/msuiche/` (layers 4–51, alpha `0.9`). Prefetch with `INSTALL_GLP=1 ./install.sh`
+or supply a local vector with `GLP_VECTOR=/path/to/vector.gguf ./start.sh`.
 
-When `GLP_STEERING=1` is active, individual requests can override the strength on
-the fly without restarting via `"vllm_xargs": {"glp_alpha": 0.0}` (or `0.9`,
-`steering_scale` alias also accepted). KV prefix cache blocks are automatically
-salted by the effective alpha so unsteered (`0.0`) and steered (`0.9`) requests
-can safely share one server and even run concurrently in the same batch. Setting
-`GLP_STEERING=1 GLP_ALPHA=0.0` lets `llama-swap` expose both default and steered
-aliases on a single loaded container with zero-second switching (see
-[examples/llama-swap.yaml](examples/llama-swap.yaml)).
-
-For interactive traffic, try `PREFILL_YIELD=short ./start.sh`. With a free slot,
-the scheduler gives queued work a turn at a prefill boundary. During sustained
-overlap it alternates up to 24 decode steps with a prefill step. This can delay
-the long request. In three paired trials with a 105K prefill already running,
-the median time to 512 code tokens fell from **16.81 s to 3.35 s**. The prefill
-request finished in **17.05 s instead of 15.61 s**. See the [v3 results and
-quality limits](docs/experiments.md) or [repeat the comparison](docs/validation.md).
-
-For repeated edits to a long document, try `PREFIX_CACHE_RETENTION_INTERVAL=8192`.
-Changing a lookup code 90% through a 105K-token prompt took **3.31 s** on
-median, down from **15.62 s**. Checkpoints use cache space that could otherwise
-hold other sessions. Ordinary appends already reuse the prefix with the default.
-
-### Global-layer prefill modes (`NVFP4_NATIVE_PREFILL`)
-
-Stock FlashInfer FA2 dequantizes the NVFP4 global KV cache to BF16 and runs on
-SM120's half-rate BF16/FP32-accum Tensor Cores (~219 TFLOPS). This recipe adds a
-custom SM120 paged causal prefill kernel ([`image/sm120_nvfp4_prefill.cu`](image/sm120_nvfp4_prefill.cu))
-for the 13 global attention layers while leaving all 39 sliding-window layers in
-exact BF16:
-
-- **`NVFP4_NATIVE_PREFILL=2` (default):** Quantizes `Q` as a 2-term residual
-  NVFP4 sum (`Q ≈ Q_hi + Q_lo`) directly against the packed NVFP4 `K` cache on
-  SM120 `mxf4nvf4` Tensor Cores, runs `P·V` on `FP8→FP16` Tensor Cores with FP32
-  outer accumulation, and splits KV automatically on short follow-up tails.
-  In the [v4 tests](docs/experiments.md#native-sm120-nvfp4-prefill), this reached **438 TFLOPS** per global layer (`2.00×` stock FA2) and cut 262K cold
-  TTFT from **56.06 s to 39.08 s** (`1.43×`), 262K warm follow-ups from **692 ms
-  to 415 ms** (`1.67×`), and 1M-token recall from **630.9 s to 357.9 s**
-  (`1.76×`). In a paired 330-problem audit (BFCL, CRUXEval-O, MATH-500 L4–L5,
-  AIME 2024, plus 14K–28K pure global-attention reasoning), it made **1** wrong
-  answer vs **2** on stock FA2, with `+0.17%` prefill PPL (`+0.22%` beyond 2K).
-- **`NVFP4_NATIVE_PREFILL=1` (max speed):** Single-pass NVFP4 `Q` (**498 TFLOPS**
-  per layer, `2.27×`). In v4 this cut 262K cold TTFT to **37.49 s** (`1.50×`) and 1M recall
-  to **329.8 s** (`1.92×`), at `+0.43%` prefill PPL (`+0.55%` beyond 2K) and
-  minor accuracy drift on tight schema/character tasks (`29/30` BFCL, `98/100`
-  CRUXEval-O vs `30/30` and `99/100` on modes `2` and `0`).
-- **`NVFP4_NATIVE_PREFILL=0` (stock FA2):** Disables the custom prefill kernel
-  and restores the stock FlashInfer FA2 BF16 dequantization path (and makes
-  `NVFP4_SPLIT_KV_MIN_TOKENS` active again). Use when strict bit-for-bit
-  global-attention parity with stock FA2 is required.
-
-See [the kernel measurements and precision audit](docs/experiments.md#native-sm120-nvfp4-prefill).
-
-## API notes
-
-- **Sampling.** Meta recommends `temperature: 1.0`, `top_p: 0.95`, and `top_k: 64`.
-- **Reasoning.** Parsed into `message.reasoning` with `usage.completion_tokens_details.reasoning_tokens` populated. Supports `reasoning_effort` (`low`, `medium`, `high`, `xhigh`) and Anthropic `/v1/messages` `thinking.budget_tokens` (`>=1024`).
-- **Structured outputs & tools.** Supports OpenAI `tools` and `response_format: {"type": "json_schema", ...}` alongside reasoning.
-- **Vision.** Supports multi-image `image_url` inputs. Set `TEXT_ONLY=1` if you don't need vision.
-- **Metrics.** Responses include `metrics` (`time_to_first_token_ms`, `mean_itl_ms`, `speculative_decoding`) and `usage.prompt_tokens_details.cached_tokens`. Pure decode speed is `1000 / mean_itl_ms`.
+Set `vllm_xargs.glp_alpha` per request (`steering_scale` also works) while steering is
+enabled. Alpha `0.0` is a no-op. The effective alpha salts the KV prefix cache so requests
+at different strengths can share a batch. GLP uses an isolated compile cache.
 
 ## Benchmarks
 
-See the [v5 comparison and tuning notes](docs/v5.md) for results on the current image.
+Paired v5/v6 serving A/B on one RTX 5090. Each arm ran three fresh boots with three
+repeats per boot, four scheduler slots, a 4,032-token budget, and cold prompts.
 
-The following recipe v2 reference was measured on December 19, 2026
-on a single dedicated RTX 5090 (driver `595.112.07`,
-CUDA 13.2) with default settings (`30,792 / 32,607 MiB` peak VRAM, **1,876,428** GPU KV tokens).
+| Metric | v5 | v6 | Delta |
+| --- | ---: | ---: | ---: |
+| `C=1` decode step | 13.727 ms | 13.112 ms | -4.48% |
+| `C=1` pooled decode | 273.5 tok/s | 282.4 tok/s | +3.24% |
+| `C=4` decode step | 16.513 ms | 15.881 ms | -3.83% |
+| `C=4` pooled decode | 186.8 tok/s | 191.5 tok/s | +2.52% |
+| 4,096-token cold TTFT | 346.2 ms | 342.8 ms | -0.99% |
+| 32,768-token cold TTFT | 2,982.6 ms | 2,957.4 ms | -0.85% |
 
-### Single-stream decode (`C=1`, 1,024 max tokens)
+The built `:v6` image was verified separately at launcher defaults. Greedy decode ran
+three repeats with 512 generated tokens per stream. Vault recall checked three depths
+with zero failures and at least 99.8% prefix reuse for warm lookups.
 
-Prose and code used `reasoning_effort: "low"`; reasoning used `"high"`.
-Decode rate is pure decode (`1000 / mean_itl_ms`).
+| Built `:v6` check | Result |
+| --- | --- |
+| Greedy prose / code / reasoning (`C=1`) | 183.7 / 377.2 / 437.6 tok/s |
+| Greedy tutorial (`C=4`) | 915.5 tok/s aggregate wall, 244.2 tok/s per stream, 15.85 ms/step |
+| Cold vault recall TTFT at 32K / 105K / 262K | 2.979 s / 11.41 s / 37.83 s |
 
-| Sampling | Workload | Decode (tok/s) | Accept len | Step time |
-| --- | --- | ---: | ---: | ---: |
-| `T=1.0, p=0.95, k=64` | Prose | **160.7** | 2.28 | 14.16 ms |
-| `T=1.0, p=0.95, k=64` | Reasoning | **340.5–376.2** *(up to 433)* | 5.00–5.54 | 14.60 ms |
-| `T=1.0, p=0.95, k=64` | Code | **256.1–295.6** | 3.68–4.25 | 14.36 ms |
-| `T=0.0` (greedy) | Prose | **169.0** | 2.38 | 14.06 ms |
-| `T=0.0` (greedy) | Reasoning | **387.2** | 5.62 | 14.52 ms |
-| `T=0.0` (greedy) | Code | **220.1–240.0** | 3.19–3.43 | 14.31 ms |
+The v6 capability audit found zero regressions (BFCL 30/30, CRUXEval-O 99/100,
+MATH-500 levels 4–5 87/100). See the [full v6 results](docs/v6.md), earlier tuning and
+1M recall in [v5](docs/v5.md#long-context-and-chunk-size) and [experiments](EXPERIMENTS.md),
+and the [v2–v6 release history](CHANGELOG.md).
 
-### Context-depth prefill, decode & needle retrieval (`T=0.0`)
+## How it fits in 32 GB
 
-Unique prompts per trial (`cached_tokens = 0`), verifying exact 8-digit vault-code recall:
+- The `BLNHC` cache holds 1,885,269 GPU KV tokens with NVFP4 on 13 global target layers and BF16 on 39 SWA layers and the drafter.
+- [Native SM120 prefill](image/sm120_nvfp4_prefill.cu) uses two-pass NVFP4 global attention with built-in split-KV. [Kernel measurements](EXPERIMENTS.md#native-sm120-nvfp4-prefill)
+- Exact-scale fused DFlash-2 context K/V and [SM120 target fusions](image/muse_sm120_fusions.cu) reduce launch overhead. [v6 implementation and results](docs/v6.md)
+- The host prompt-token cache and current-turn parser fast path reduce repeated tokenization and parsing on long follow-ups. [Follow-up measurements](EXPERIMENTS.md#follow-up-turns-on-long-prompts)
 
-| Nominal | Prompt tokens | Needle | TTFT | Prefill (tok/s) | Decode (tok/s) | Step time |
-| ---: | ---: | --- | ---: | ---: | ---: | ---: |
-| 1K | 1,284 | PASS | 0.11 s | **11,569** | 293.1 | 15.47 ms |
-| 7K | 7,318 | PASS | 0.65 s | **11,322** | — | — |
-| 8K | 9,075 | PASS | 0.82 s | **11,015** | 158.1 | 16.27 ms |
-| 32K | 35,829 | PASS | 3.78 s | **9,481** | 222.2 | 17.69 ms |
-| 56K | 55,948 | PASS | 6.52 s | **8,582** | — | — |
-| 128K | 148,860 | PASS | 25.41 s | **5,858** | 257.5 | 19.24 ms |
-| 300K | 345,924 | PASS | 98.00 s | **3,530** | 213.9 | 23.08 ms |
+## Validation
 
-Prefix-cached 55,616-token follow-up hit in **67 ms TTFT**.
+```bash
+./scripts/verify_weights.sh
+python3 scripts/quality_gate.py --base-url http://127.0.0.1:8032 \
+  --model muse-glimmer-1.5-30b-nvfp4 --serial --output /tmp/muse-gate.json
+```
 
-### Concurrent decode (`C=4`, 512 tokens/stream, `T=0.0`)
+See [validation](docs/validation.md) for benchmark commands, streaming and vision checks, and container unit tests.
 
-**817.7–877.7 tok/s** aggregate decode (**246.4 tok/s** per stream, `17.43 ms/step`).
+## Files and license
 
-## License
+| Path | Purpose |
+| --- | --- |
+| [config.sh](config.sh), [install.sh](install.sh) | Pinned revisions, weight verification, and image build |
+| [serve.sh](serve.sh), [start.sh](start.sh), [stop.sh](stop.sh) | Foreground launcher and background server controls |
+| [image/](image/) | Container definition, patches, and kernels |
+| [scripts/](scripts/), [tests/](tests/) | Benchmark and validation tools, unit and API tests |
+| [docs/validation.md](docs/validation.md), [docs/v6.md](docs/v6.md) | Test procedures, current-release measurements and audit |
+| [EXPERIMENTS.md](EXPERIMENTS.md), [CHANGELOG.md](CHANGELOG.md) | Earlier experiments and release history |
 
-Repository scripts and packaging are MIT licensed (see [LICENSE](LICENSE)).
-Muse Glimmer 1.5 weights and upstream vLLM patches remain under their respective
-Apache 2.0 licenses. The optional [split-KV kernel](image/sm120_swa_splitkv.py)
-comes from [vLLM PR #75863](https://github.com/vllm-project/vllm/pull/75863)
-under [Apache 2.0](image/LICENSE-Apache-2.0).
+Scripts and packaging use the [MIT license](LICENSE). Muse Glimmer weights and
+upstream vLLM patches use Apache 2.0. The optional [split-KV kernel](image/sm120_swa_splitkv.py)
+comes from [vLLM PR #75863](https://github.com/vllm-project/vllm/pull/75863) under
+[Apache 2.0](image/LICENSE-Apache-2.0).

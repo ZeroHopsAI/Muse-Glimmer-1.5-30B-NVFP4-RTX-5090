@@ -1,4 +1,7 @@
-# Recipe v3 on a single RTX 5090
+# Serving experiments on one RTX 5090
+
+These measurements cover recipe v3 scheduling and caching, and recipe v4
+[native SM120 NVFP4 prefill](#native-sm120-nvfp4-prefill).
 
 For mixed workloads, set `PREFILL_YIELD=short` before starting the server.
 Leave it off for dedicated bulk jobs. The default uses vLLM's own scheduler.
@@ -7,7 +10,7 @@ KV formats, sampling and rejection method from v2.
 
 ## Where the time goes
 
-![Median completion time of interactive and long requests, in seconds](../assets/serving-latency.svg)
+![Median completion time of interactive and long requests, in seconds](assets/serving-latency.svg)
 
 The left side measures what the interactive client waits. The right side
 shows the cost to the long request. Each pair uses the same prompts on v2
@@ -100,7 +103,7 @@ generation still caused one preemption. The stock scheduler had two.
 
 ## Editing an existing prompt
 
-![Median time to the updated answer with default retention and 8,192 or 4,096 tokens between checkpoints](../assets/edit-reuse.svg)
+![Median time to the updated answer with default retention and 8,192 or 4,096 tokens between checkpoints](assets/edit-reuse.svg)
 
 The global KV cache can reuse a matching prefix only where the sliding-window
 layers also have the state needed to resume. By default an unchanged document
@@ -139,12 +142,12 @@ evict useful state when several documents share the pool.
 
 ## How to reproduce the measurements
 
-See [validation](validation.md). Use one model process at a time, an idle
+See [validation](docs/validation.md). Use one model process at a time, an idle
 GPU, an identical cache history for shared-prefix tests and a fresh cache
 salt for each cold request. Run the scripts from the same checkout against
 both images. The performance screen uses two warmups, five repetitions and
 512 tokens per decode. Its client wall rate includes prefill. The historical
-1,024-token v2 runs in the README use a different cap.
+[1,024-token v2 runs](CHANGELOG.md#v2) use a different cap.
 
 Hardware and software for this run were an RTX 5090, driver 595.112.07,
 vLLM `bbeefbde4` and FlashInfer 0.7.7. The server used a 1,048,576-token limit,
@@ -248,13 +251,13 @@ tokenizer: the start of a special token, and a letter that follows a line
 feed. The cache checks the tokenizer properties those rules rely on and falls
 back to the stock path for any other tokenizer, for prompts under 8,192
 characters, and for requests that truncate, pad or return offsets.
-[`tests/test_token_cache.py`](../tests/test_token_cache.py) compares it with
+[`tests/test_token_cache.py`](tests/test_token_cache.py) compares it with
 the stock tokenizer at every candidate position and over random edits.
 
 The Glimmer reasoning parser only reads the text after the last assistant
 opener. It now decodes from the last `<|start|>` token and falls back to the
 whole prompt when that tail has no assistant opener.
-[`tests/test_reasoning_turn.py`](../tests/test_reasoning_turn.py) checks the
+[`tests/test_reasoning_turn.py`](tests/test_reasoning_turn.py) checks the
 result against a full decode on random turns.
 
 Each recall case sends a cold lookup and two follow-ups that share all but
@@ -465,7 +468,7 @@ On the same RTX 5090, native `mxf4nvf4` FP4 Tensor Cores peak at 2,038 TFLOPS
 (`7.9×`) and `FP8→FP16` Tensor Cores peak at 1,025 TFLOPS (`4.0×`).
 
 We added a standalone SM120 CUDA kernel
-([`image/sm120_nvfp4_prefill.cu`](../image/sm120_nvfp4_prefill.cu)) wired into
+([`image/sm120_nvfp4_prefill.cu`](image/sm120_nvfp4_prefill.cu)) wired into
 vLLM's FlashInfer backend for global causal BF16-query / NVFP4-KV prefill layers.
 All 39 sliding-window layers stay on stock exact BF16 attention, and uniform
 DFlash-2 decode verification stays on CUDA-graphed FlashInfer decode.
