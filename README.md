@@ -172,18 +172,10 @@ python3 scripts/quality_gate.py --base-url http://127.0.0.1:8032 \
 
 See [validation](docs/validation.md) for benchmark commands, streaming and vision checks, and container unit tests.
 
-## Files and license
-
-| Path | Purpose |
-| --- | --- |
-| [config.sh](config.sh), [install.sh](install.sh) | Pinned revisions, weight verification, and image build |
-| [serve.sh](serve.sh), [start.sh](start.sh), [stop.sh](stop.sh) | Foreground launcher and background server controls |
-| [image/](image/) | Container definition, patches, and kernels |
-| [scripts/](scripts/), [tests/](tests/) | Benchmark and validation tools, unit and API tests |
-| [docs/validation.md](docs/validation.md), [docs/v6.md](docs/v6.md) | Test procedures, current-release measurements and audit |
-| [EXPERIMENTS.md](EXPERIMENTS.md), [CHANGELOG.md](CHANGELOG.md) | Earlier experiments and release history |
+## License
 
 Scripts and packaging use the [MIT license](LICENSE). Muse Glimmer weights and
-upstream vLLM patches use Apache 2.0. The optional [split-KV kernel](image/sm120_swa_splitkv.py)
-comes from [vLLM PR #75863](https://github.com/vllm-project/vllm/pull/75863) under
-[Apache 2.0](image/LICENSE-Apache-2.0).
+upstream vLLM patches use Apache 2.0, including the optional
+[split-KV kernel](image/sm120_swa_splitkv.py) under
+[Apache 2.0](image/LICENSE-Apache-2.0). See [CREDITS.md](CREDITS.md) for
+upstream projects and attributions.

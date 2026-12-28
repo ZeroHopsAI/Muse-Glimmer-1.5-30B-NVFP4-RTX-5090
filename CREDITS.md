@@ -1,0 +1,8 @@
+# Credits
+
+This recipe builds on work from the following projects and contributors:
+
+- **Meta:** [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) and [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) DFlash-2 drafter (Apache 2.0).
+- **vLLM project:** [vllm-project/vllm](https://github.com/vllm-project/vllm) serving engine (Apache 2.0), including native Glimmer 1.5 support ([PR #75696](https://github.com/vllm-project/vllm/pull/75696)), fused vision normalization ([PR #76099](https://github.com/vllm-project/vllm/pull/76099)), hybrid cache eviction ([PR #63851](https://github.com/vllm-project/vllm/pull/63851)), and the optional sliding-window split-KV kernel in [image/sm120_swa_splitkv.py](image/sm120_swa_splitkv.py) from [PR #75863](https://github.com/vllm-project/vllm/pull/75863) ([Apache 2.0](image/LICENSE-Apache-2.0)).
+- **FlashInfer:** [flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer) attention and GEMM kernels.
+- **Matt Suiche:** optional GLP v3 steering vector [msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP](https://huggingface.co/msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP).
