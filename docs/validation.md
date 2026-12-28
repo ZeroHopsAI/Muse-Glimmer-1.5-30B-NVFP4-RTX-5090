@@ -43,7 +43,7 @@ Start each shared-cache replay with the same request history. To compare cold
 requests, add `--cold` to **both** serial commands and use fresh report paths.
 Each sample then gets its own cache salt and must report zero cached tokens.
 Keep the shared-cache results. A different prompt that populated a shared prefix
-can change subsequent reasoning even at `C=1`. See [v5 results](v5.md).
+can change subsequent reasoning even at `C=1`.
 
 Run the strict concurrency diagnostic separately on the server under test.
 
@@ -64,8 +64,9 @@ or report-writing errors.
 
 ## Run the benchmark
 
-See the [v6 results](v6.md) for the paired comparison and built-image checks.
-Earlier scheduler, cache and prefill measurements are in [experiments](../EXPERIMENTS.md).
+See [GitHub Releases](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases)
+for release benchmark numbers and [GitHub Issues](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/issues)
+for experiment logs.
 
 ```bash
 python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \

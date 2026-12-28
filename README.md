@@ -14,7 +14,7 @@ requantization and supports reasoning, tools, structured outputs, and image visi
 **v6 is the default.** Exact-scale fused DFlash-2 context K/V and bit-faithful
 SM120 target fusions cut decode step latency by **4.5% at C=1** and **3.8% at C=4**
 versus v5, with zero capability regressions in the audit.
-See the [v6 results](docs/v6.md), [upgrade steps](#upgrading), and [changelog](CHANGELOG.md).
+See the [v6 release](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases/tag/v6), [upgrade steps](#upgrading), and [all releases](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases).
 
 ## Overview
 
@@ -89,7 +89,7 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 | `KV_CACHE_DTYPE` | `nvfp4` | Global KV format (`auto` for BF16) |
 | `DFLASH_TOKENS` | `15` | Draft length (`0` disables speculative decoding) |
 | `GPU_UTIL` | `0.95` | vLLM GPU memory utilization |
-| `NVFP4_NATIVE_PREFILL` | `2` | Two-pass SM120 global prefill. Use `1` for single-pass or `0` for stock FlashInfer FA2. [Speed and precision](EXPERIMENTS.md#native-sm120-nvfp4-prefill) |
+| `NVFP4_NATIVE_PREFILL` | `2` | Two-pass SM120 global prefill. Use `1` for single-pass or `0` for stock FlashInfer FA2. |
 | `SM120_FUSIONS` | `1` | Target CUDA fusions. `0` uses stock ops and a separate compile cache. |
 | `PREFILL_YIELD` | `off` | `short` lets other work progress during long prefills |
 | `PREFIX_CACHE_RETENTION_INTERVAL` | `0` | Save SWA checkpoints every N prompt tokens for edits. Use multiples of 64. |
@@ -107,11 +107,11 @@ See [serve.sh](serve.sh) for `NVFP4_MLP_BACKEND`, `NVFP4_W4A16_BACKEND`, `SPLIT_
 
 `PREFILL_YIELD=short ./start.sh` lets waiting requests use free slots at prefill
 boundaries and alternates up to 24 decode steps with one prefill step under overlap.
-Interactive replies can finish sooner while long prefills take longer. [Scheduler trials](EXPERIMENTS.md#where-the-time-goes)
+Interactive replies can finish sooner while long prefills take longer.
 
 `PREFIX_CACHE_RETENTION_INTERVAL=8192` saves SWA checkpoints for edits within a
 cached document. Checkpoints consume cache capacity. Appends already reuse matching
-prefixes with defaults. [Document-edit trials](EXPERIMENTS.md#editing-an-existing-prompt)
+prefixes with defaults.
 
 ### Optional GLP activation steering
 
@@ -151,16 +151,17 @@ with zero failures and at least 99.8% prefix reuse for warm lookups.
 | Cold vault recall TTFT at 32K / 105K / 262K | 2.979 s / 11.41 s / 37.83 s |
 
 The v6 capability audit found zero regressions (BFCL 30/30, CRUXEval-O 99/100,
-MATH-500 levels 4–5 87/100). See the [full v6 results](docs/v6.md), earlier tuning and
-1M recall in [v5](docs/v5.md#long-context-and-chunk-size) and [experiments](EXPERIMENTS.md),
-and the [v2–v6 release history](CHANGELOG.md).
+MATH-500 levels 4–5 87/100). See the [v6 release](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases/tag/v6)
+for full results, [GitHub Releases](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases)
+for v3–v5 history, and [GitHub Issues](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/issues)
+for experiments.
 
 ## How it fits in 32 GB
 
 - The `BLNHC` cache holds 1,885,269 GPU KV tokens with NVFP4 on 13 global target layers and BF16 on 39 SWA layers and the drafter.
-- [Native SM120 prefill](image/sm120_nvfp4_prefill.cu) uses two-pass NVFP4 global attention with built-in split-KV. [Kernel measurements](EXPERIMENTS.md#native-sm120-nvfp4-prefill)
-- Exact-scale fused DFlash-2 context K/V and [SM120 target fusions](image/muse_sm120_fusions.cu) reduce launch overhead. [v6 implementation and results](docs/v6.md)
-- The host prompt-token cache and current-turn parser fast path reduce repeated tokenization and parsing on long follow-ups. [Follow-up measurements](EXPERIMENTS.md#follow-up-turns-on-long-prompts)
+- [Native SM120 prefill](image/sm120_nvfp4_prefill.cu) uses two-pass NVFP4 global attention with built-in split-KV.
+- Exact-scale fused DFlash-2 context K/V and [SM120 target fusions](image/muse_sm120_fusions.cu) reduce launch overhead.
+- The host prompt-token cache and current-turn parser fast path reduce repeated tokenization and parsing on long follow-ups.
 
 ## Validation
 
