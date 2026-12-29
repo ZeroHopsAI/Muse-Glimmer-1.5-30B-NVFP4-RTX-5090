@@ -197,6 +197,28 @@ docker run --rm --network none -e NVIDIA_VISIBLE_DEVICES=void \
 The tokenizer mount lets the prompt token cache and reasoning parser tests
 compare against the installed Muse tokenizer. Without it they are skipped.
 
+## Test vision encoder preparation and CUDA graphs
+
+Run the vision tests in the patched image with GPU access.
+
+```bash
+source ./config.sh
+docker run --rm --gpus "device=${GPU:-0}" --network none \
+  -v "$PWD:/repo:ro" -w /repo --entrypoint python3 "$IMAGE" \
+  -B -m pytest -p no:cacheprovider tests/test_muse_vision_accel.py -v
+```
+
+For live comparisons, restart with the same settings and toggle `VIT_CUDAGRAPH`
+between `0` and `1`. `VIT_CUDAGRAPH_MAX_TOKENS` caps the automatic graph budget.
+Batches above the budget run eagerly. Uncapped `VIT_CUDAGRAPH=1` eliminates the
+cold first-image JIT spike at the cost of ~1.35 GiB graph memory (~314K fewer KV
+tokens) and ~8 s longer startup on 32 GB RTX 5090, so `VIT_CUDAGRAPH=0` remains
+the default.
+
+The checkpoint uses MXFP8 for the ViT attention projections and the second MLP
+projection. vLLM's default SM120 route selects FlashInfer CUTLASS explicitly.
+The cuDNN ranking backport applies to FlashInfer calls with `backend="auto"`.
+
 ## Test the SM120 native NVFP4 prefill kernel on GPU
 
 ```bash

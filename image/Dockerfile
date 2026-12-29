@@ -22,6 +22,7 @@ COPY patch_muse_glp.py /tmp/patch_muse_glp.py
 COPY muse_sm120_fusions.cu /tmp/muse_sm120_fusions.cu
 COPY muse_sm120_fusions.py /tmp/muse_sm120_fusions.py
 COPY patch_sm120_fusions.py /tmp/patch_sm120_fusions.py
+COPY patch_muse_vision.patch patch_flashinfer_mxfp8_cudnn.patch /tmp/
 RUN set -eux; \
     SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
     patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_vllm_startup.patch; \
@@ -46,6 +47,8 @@ RUN set -eux; \
       /tmp/muse_sm120_fusions.cu -o /usr/local/lib/libmuse_sm120_fusions.so; \
     mv /tmp/muse_sm120_fusions.py "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/"; \
     python3 -I /tmp/patch_sm120_fusions.py; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_muse_vision.patch; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_flashinfer_mxfp8_cudnn.patch; \
     mv /tmp/muse_scheduler.py "${SITE_PACKAGES}/vllm/v1/core/sched/"; \
     mv /tmp/muse_token_cache.py "${SITE_PACKAGES}/vllm/renderers/"; \
     python3 -I /tmp/patch_muse_token_cache.py; \
@@ -101,5 +104,6 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/v1/attention/ops/sm120_swa_splitkv.py" \
       "${SITE_PACKAGES}/vllm/v1/attention/backends/muse_sm120_nvfp4_prefill.py" \
       "${SITE_PACKAGES}/flashinfer/prefill.py" \
+      "${SITE_PACKAGES}/flashinfer/gemm/gemm_base.py" \
       "${SITE_PACKAGES}/flashinfer/xqa.py"; \
     rm -f /tmp/patch_*.py /tmp/patch_*.patch /tmp/sm120_nvfp4_prefill.cu /tmp/muse_sm120_fusions.cu /tmp/muse_dflash2_head.cu

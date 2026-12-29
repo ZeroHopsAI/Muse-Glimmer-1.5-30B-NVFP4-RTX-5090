@@ -18,6 +18,8 @@ NVFP4_SPLIT_KV_MIN_TOKENS="${NVFP4_SPLIT_KV_MIN_TOKENS:-0}"
 NVFP4_NATIVE_PREFILL="${NVFP4_NATIVE_PREFILL:-2}"
 SPLIT_SWA="${SPLIT_SWA:-0}"
 SM120_FUSIONS="${SM120_FUSIONS:-1}"
+VIT_CUDAGRAPH="${VIT_CUDAGRAPH:-0}"
+VIT_CUDAGRAPH_MAX_TOKENS="${VIT_CUDAGRAPH_MAX_TOKENS:-}"
 DFLASH_TREE="${DFLASH_TREE:-0}"
 DFLASH_TWO_STAGE_HEAD="${DFLASH_TWO_STAGE_HEAD:-1}"
 NVFP4_MLP_BACKEND="${NVFP4_MLP_BACKEND:-auto}"
@@ -44,6 +46,11 @@ fi
 [[ "$NVFP4_NATIVE_PREFILL" =~ ^[012]$ ]] || die "NVFP4_NATIVE_PREFILL must be 0, 1, or 2"
 [[ "$SPLIT_SWA" =~ ^[01]$ ]] || die "SPLIT_SWA must be 0 or 1"
 [[ "$SM120_FUSIONS" =~ ^[01]$ ]] || die "SM120_FUSIONS must be 0 or 1"
+[[ "$VIT_CUDAGRAPH" =~ ^[01]$ ]] || die "VIT_CUDAGRAPH must be 0 or 1"
+if [[ -n "$VIT_CUDAGRAPH_MAX_TOKENS" ]]; then
+  [[ "$VIT_CUDAGRAPH_MAX_TOKENS" =~ ^(6[4-9]|[7-9][0-9]|[1-9][0-9]{2,})$ ]] \
+    || die "VIT_CUDAGRAPH_MAX_TOKENS must be an integer of at least 64 without leading zeros"
+fi
 [[ "$DFLASH_TREE" =~ ^[01]$ ]] || die "DFLASH_TREE must be 0 or 1"
 [[ "$DFLASH_TWO_STAGE_HEAD" =~ ^[01]$ ]] || die "DFLASH_TWO_STAGE_HEAD must be 0 or 1"
 [[ "$NVFP4_MLP_BACKEND" =~ ^(auto|flashinfer_cutlass|flashinfer_b12x)$ ]] || die "NVFP4_MLP_BACKEND must be auto, flashinfer_cutlass or flashinfer_b12x"
@@ -168,6 +175,13 @@ else
   ARGS+=(--limit-mm-per-prompt "${LIMIT_MM_PER_PROMPT:-$DEFAULT_MM_LIMIT}")
   if [[ "$SKIP_MM_PROFILING" == "1" ]]; then
     ARGS+=(--skip-mm-profiling)
+  fi
+  if [[ "$VIT_CUDAGRAPH" == "1" ]]; then
+    VIT_CUDAGRAPH_CAP=""
+    if [[ -n "$VIT_CUDAGRAPH_MAX_TOKENS" ]]; then
+      VIT_CUDAGRAPH_CAP=",\"encoder_cudagraph_max_token_budget\":$VIT_CUDAGRAPH_MAX_TOKENS"
+    fi
+    ARGS+=(--compilation-config "{\"cudagraph_mm_encoder\":true$VIT_CUDAGRAPH_CAP}")
   fi
 fi
 

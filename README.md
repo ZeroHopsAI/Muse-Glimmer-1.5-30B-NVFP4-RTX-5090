@@ -100,6 +100,8 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 | `CHAT_DATE` | unset | Pin a specific calendar date (`YYYY-MM-DD`). If unset, pinning uses the host's local date at launch. |
 | `LIMIT_MM_PER_PROMPT` | `{"video":0}` | Video disabled. Uses vLLM's 999-image default. |
 | `TEXT_ONLY` | `0` | `1` skips the vision tower |
+| `VIT_CUDAGRAPH` | `0` | `1` enables CUDA graphs for image encoding in a build with the vision backport |
+| `VIT_CUDAGRAPH_MAX_TOKENS` | vLLM default | Caps automatic image graph budgets in output tokens, minimum `64` |
 | `GLP_STEERING` / `GLP_VECTOR` | `0` / unset | Enable steering or use a local GGUF vector |
 | `GLP_ALPHA` / `GLP_LAYERS` | Vector defaults | Override strength or layer IDs and ranges such as `4-51` |
 

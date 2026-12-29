@@ -114,6 +114,24 @@ class LauncherTests(unittest.TestCase):
             self.assertIn(("-e", f"{flag}={value}"), zip(args, args[1:]))
         self.launch(fail="DFLASH_TWO_STAGE_HEAD must be 0 or 1", DFLASH_TWO_STAGE_HEAD="yes")
 
+    def test_vit_cudagraph_opt_in(self):
+        flag = "--compilation-config"
+        for options in ({}, {"VIT_CUDAGRAPH": "0"}, {"VIT_CUDAGRAPH": "1", "TEXT_ONLY": "1"}):
+            self.assertNotIn(flag, self.launch(**options))
+        args = self.launch(VIT_CUDAGRAPH="1")
+        self.assertEqual(args.count(flag), 1)
+        self.assertEqual(json.loads(args[args.index(flag) + 1]), {"cudagraph_mm_encoder": True})
+        args = self.launch(VIT_CUDAGRAPH="1", VIT_CUDAGRAPH_MAX_TOKENS="1024")
+        self.assertEqual(json.loads(args[args.index(flag) + 1]), {
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_max_token_budget": 1024,
+        })
+
+    def test_vit_cudagraph_validation(self):
+        self.launch(fail="VIT_CUDAGRAPH must be 0 or 1", VIT_CUDAGRAPH="yes")
+        for value in ("63", "064", "1e3"):
+            self.launch(fail="VIT_CUDAGRAPH_MAX_TOKENS must be", VIT_CUDAGRAPH_MAX_TOKENS=value)
+
     def test_pytorch_cuda_alloc_conf_default(self):
         args = self.launch()
         self.assertIn(("-e", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"), zip(args, args[1:]))
