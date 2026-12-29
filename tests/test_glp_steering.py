@@ -6,9 +6,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
+import pytest
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,7 +107,7 @@ def _apply_projection(h: torch.Tensor, spec, layer_idx: int, token_alpha=None) -
         alpha_col = torch.full((h.shape[0], 1), spec.alpha, dtype=torch.float32)
     else:
         alpha_col = torch.as_tensor(token_alpha, dtype=torch.float32).unsqueeze(-1)
-    proj = torch.matmul((coeff * spec.dir_scales) * alpha_col, dirs)
+    proj = torch.matmul((coeff * spec.dir_scales[layer_idx]) * alpha_col, dirs)
     return (h_fp32 - proj).to(h.dtype)
 
 
@@ -133,7 +135,8 @@ class GLPSteeringTests(unittest.TestCase):
         self.assertEqual(spec.matched_layers, (2, 5))
         self.assertEqual(spec.rank, 1)
         self.assertAlmostEqual(spec.alpha, 0.9, places=5)
-        self.assertEqual(tuple(spec.stack.shape), (num_layers, muse_glp.MAX_RANK, width))
+        self.assertEqual(tuple(spec.stack.shape), (num_layers, 1, width))
+        self.assertEqual(spec.dir_scales[:, 0].tolist(), [0, 0, 1, 0, 0, 1, 0, 0])
 
         # Unsteered layer is an exact no-op
         h = torch.randn(4, width, dtype=torch.bfloat16)
@@ -305,4 +308,147 @@ class GLPSteeringTests(unittest.TestCase):
         for mod in (mg, mr, ip):
             src = Path(mod.__file__).read_text()
             self.assertIn(marker, src, f"missing marker in {mod.__file__}")
-        self.assertIn("if self._glp_active:", Path(mg.__file__).read_text())
+
+
+@pytest.mark.parametrize(
+    "alphas,rank,sm120,width,dtype",
+    [
+        pytest.param([0.0, 0.0], 1, True, 6656, torch.bfloat16, id="zero-alpha"),
+        pytest.param([0.9, 0.9], 1, True, 6656, torch.bfloat16, id="positive"),
+        pytest.param([-0.9, -0.9], 1, True, 6656, torch.bfloat16, id="negative"),
+        pytest.param([0.0, 0.9], 1, True, 6656, torch.bfloat16, id="mixed"),
+        pytest.param([0.0, 0.9], 2, True, 6656, torch.bfloat16, id="rank-two"),
+        pytest.param([0.0, 0.9], 1, False, 6656, torch.bfloat16, id="sm120-disabled"),
+        pytest.param([0.0, 0.9], 1, True, 64, torch.bfloat16, id="other-width"),
+        pytest.param([0.0, 0.9], 1, True, 6656, torch.float32, id="other-dtype"),
+    ],
+)
+def test_model_steers_before_next_norm_and_draft_taps(
+    monkeypatch, tmp_path, alphas, rank, sm120, width, dtype
+):
+    pytest.importorskip("vllm")
+    from vllm.models.muse_glimmer.common import model as mg
+
+    fusions = mg._muse_sm120_fusions
+    with mock.patch.object(torch.cuda, "is_available", return_value=True), mock.patch.object(
+        torch.cuda, "get_device_capability", return_value=(12, 0)
+    ), mock.patch.object(fusions, "_load_lib", return_value=object()):
+        monkeypatch.setenv("VLLM_MUSE_SM120_FUSIONS", str(int(sm120)))
+        available = width == 6656 and fusions.sm120_fusions_available()
+    uses_fp4 = available and dtype == torch.bfloat16
+
+    def op_fp4(x, residual, w1, w2, scale, eps1, eps2):
+        # Carry the reference normalized input through the quantized activation
+        # contract while leaving CUDA execution to the kernel tests.
+        normalized, out = fusions.muse_sandwich_gemma_rmsnorm_impl(
+            x, residual, w1, w2, eps1, eps2
+        )
+        return normalized, scale, out
+
+    ops = torch.ops.vllm
+    sandwich = mock.Mock(wraps=fusions.muse_sandwich_gemma_rmsnorm_impl)
+    fp4 = mock.Mock(side_effect=op_fp4)
+    monkeypatch.setattr(ops, "muse_sandwich_gemma_rmsnorm", sandwich)
+    monkeypatch.setattr(ops, "muse_sandwich_gemma_rmsnorm_fp4", fp4)
+    monkeypatch.setattr(mg, "fused_sandwich_norm", fusions.muse_sandwich_gemma_rmsnorm_impl)
+    monkeypatch.setattr(mg, "get_pp_group", lambda: SimpleNamespace(
+        is_first_rank=True, is_last_rank=True
+    ))
+
+    def attention(x):
+        return x.roll(3, dims=-1) * 0.125
+
+    class MLP(torch.nn.Module):
+        gate_up_proj = SimpleNamespace(
+            input_global_scale_inv=torch.ones(()),
+            input_size_per_partition=width,
+            _input_quant_key=mg.kNvfp4Dynamic,
+        )
+
+        def forward(self, x):
+            assert isinstance(x, mg.QuantizedActivation) == uses_fp4
+            data = x.data if uses_fp4 else x
+            return data.roll(7, dims=-1) * 0.25
+
+    class Norm(torch.nn.Module):
+        variance_epsilon = 1e-5
+
+        def __init__(self, weight):
+            super().__init__()
+            self.weight = torch.full((width,), weight, dtype=dtype)
+
+        def forward(self, x):
+            return fusions._gemma_rms_norm_ref(x, self.weight, self.variance_epsilon)
+
+    num_layers = 6
+    model = mg.MuseGlimmerModel.__new__(mg.MuseGlimmerModel)
+    torch.nn.Module.__init__(model)
+    model.start_layer, model.end_layer = 0, num_layers
+    model._aux_first_local_layer = 0
+    model.aux_hidden_state_layers = tuple(range(1, num_layers + 1))
+    model.norm = Norm(0.125)
+    model.fuse_across_layers = True
+    model.layers = torch.nn.ModuleList()
+    for _ in range(num_layers):
+        layer = mg.MuseGlimmerDecoderLayer.__new__(mg.MuseGlimmerDecoderLayer)
+        torch.nn.Module.__init__(layer)
+        layer._use_sm120_sandwich = available
+        layer.input_layernorm = Norm(0.0)
+        layer.post_attention_layernorm = Norm(-0.25)
+        layer.pre_feedforward_layernorm = Norm(0.125)
+        layer.post_feedforward_layernorm = Norm(0.25)
+        layer.self_attn = lambda *, positions, hidden_states: attention(hidden_states)
+        layer.mlp = MLP()
+        model.layers.append(layer)
+
+    tensors = []
+    for layer_idx in (4, 5):
+        for dir_idx in range(rank):
+            direction = np.zeros(width, dtype=np.float32)
+            direction[layer_idx + dir_idx :: 8] = 1.0
+            name = f"direction.{layer_idx}" + (f".{dir_idx}" if dir_idx else "")
+            tensors.append((name, direction))
+    gguf = tmp_path / "model-test.gguf"
+    _write_gguf(gguf, _base_meta([4, 5], tensors, **{"glp.rank": rank}), tensors)
+    spec = muse_glp.load_glp_vector(str(gguf), num_layers=num_layers, hidden_size=width)
+    model._glp_active = True
+    model._glp_steer = spec.stack
+    model._glp_dir_scales = spec.dir_scales
+    model._glp_token_alpha = torch.tensor([*alphas, 123.0])
+
+    hidden = torch.randn((2, width), dtype=dtype, generator=torch.Generator().manual_seed(7))
+    positions = torch.arange(2)
+    out, taps = model(None, positions, None, inputs_embeds=hidden)
+    assert fp4.call_count == (num_layers if uses_fp4 else 0)
+    glp_calls = [call for call in sandwich.call_args_list if len(call.args) == 9]
+    if uses_fp4 and rank == 1:
+        assert len(glp_calls) == num_layers
+        assert [call.args[7].item() for call in glp_calls] == [0, 0, 0, 0, 1, 1]
+        assert glp_calls[-1].args[3] is None
+        assert all(
+            call.args[8].shape == (2,)
+            and call.args[8].data_ptr() == model._glp_token_alpha.data_ptr()
+            for call in glp_calls
+        )
+    else:
+        assert not glp_calls
+
+    expected = hidden
+    assert len(taps) == num_layers
+    for layer_idx, (layer, tap) in enumerate(zip(model.layers, taps)):
+        attn = attention(layer.input_layernorm(expected))
+        residual = expected + layer.post_attention_layernorm(attn)
+        mlp = layer.pre_feedforward_layernorm(residual).roll(7, dims=-1) * 0.25
+        expected = _apply_projection(
+            residual + layer.post_feedforward_layernorm(mlp), spec, layer_idx, alphas
+        )
+        assert torch.equal(tap.view(torch.uint8), expected.view(torch.uint8))
+    torch.testing.assert_close(out, model.norm(expected), rtol=0, atol=1e-3)
+
+    if 0.0 in alphas:
+        model._glp_active = False
+        unsteered, unsteered_taps = model(None, positions, None, inputs_embeds=hidden)
+        for row, alpha in enumerate(alphas):
+            if alpha == 0:
+                for actual, baseline in zip([out, *taps], [unsteered, *unsteered_taps]):
+                    assert torch.equal(actual[row].view(torch.uint8), baseline[row].view(torch.uint8))

@@ -8,6 +8,7 @@ This recipe builds on work from the following projects and contributors:
 - **vLLM prefix-cache backport:** [PR #78095](https://github.com/vllm-project/vllm/pull/78095) for DFlash draft KV reuse on shorter follow-ups (Apache 2.0).
 - **FlashInfer:** [flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer) attention and GEMM kernels.
 - **Matt Suiche:** optional GLP v3 steering vector [msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP](https://huggingface.co/msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP).
+- **tu95/pico-thor:** fused norm and inline projection ideas from `muse/kernels.cu` and `muse/abliterate.hpp` in [tu95/pico-thor](https://github.com/tu95/pico-thor) (MIT).
 - **NevermindNilas and ApatheticMioz:** `current_date` pinning idea from [NevermindNilas/glimmer-turbo at `b8068df`](https://github.com/NevermindNilas/glimmer-turbo/commit/b8068df) (MIT) and [ApatheticMioz/glimmer-turbo-win](https://github.com/ApatheticMioz/glimmer-turbo-win) (MIT).
 
 ## Missing a credit?

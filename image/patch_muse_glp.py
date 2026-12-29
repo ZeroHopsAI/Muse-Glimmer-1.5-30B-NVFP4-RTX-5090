@@ -79,31 +79,26 @@ if MARKER not in src:
     src = src.replace(old_init, new_init, 1)
 
     old_fuse = "        fuse = self.fuse_across_layers and hidden_states.dtype == torch.bfloat16"
-    new_fuse = """        fuse = (
-            not self._glp_active
-            and self.fuse_across_layers
-            and hidden_states.dtype == torch.bfloat16
-        )
-        _glp_alpha = (
-            self._glp_token_alpha[: hidden_states.shape[0]].unsqueeze(-1)
+    new_fuse = old_fuse + """
+        glp_alpha = (
+            self._glp_token_alpha[: hidden_states.shape[0]]
             if self._glp_active
             else None
         )"""
     assert src.count(old_fuse) == 1, f"anchor old_fuse count={src.count(old_fuse)}"
     src = src.replace(old_fuse, new_fuse, 1)
 
-    old_tap = "            normalized = residual if next_input_norm is not None else None"
-    new_tap = """            normalized = residual if next_input_norm is not None else None
-            if self._glp_active:
-                _glp_dirs = self._glp_steer[layer_idx]
-                _glp_h = hidden_states.float()
-                _glp_coeff = torch.matmul(_glp_h, _glp_dirs.transpose(0, 1))
-                _glp_proj = torch.matmul(
-                    (_glp_coeff * self._glp_dir_scales) * _glp_alpha, _glp_dirs
-                )
-                hidden_states = (_glp_h - _glp_proj).to(hidden_states.dtype)"""
-    assert src.count(old_tap) == 1, f"anchor old_tap count={src.count(old_tap)}"
-    src = src.replace(old_tap, new_tap, 1)
+    old_call = """                next_input_norm=next_input_norm,
+            )"""
+    new_call = """                next_input_norm=next_input_norm,
+                glp=(
+                    (self._glp_steer[layer_idx], self._glp_dir_scales[layer_idx], glp_alpha)
+                    if glp_alpha is not None
+                    else None
+                ),
+            )"""
+    assert src.count(old_call) == 1, f"anchor old_call count={src.count(old_call)}"
+    src = src.replace(old_call, new_call, 1)
     mg_path.write_text(src)
     print(f"Patched {mg_path}")
 

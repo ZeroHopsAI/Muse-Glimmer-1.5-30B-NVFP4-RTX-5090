@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 try:
     import torch
 except ImportError:
@@ -138,6 +140,83 @@ class SM120FusionsOfflineTests(unittest.TestCase):
         folded_rel_err = (folded - ref).norm() / ref.norm()
         self.assertLess(exact_rel_err.item(), 1e-6)
         self.assertGreater(folded_rel_err.item(), 0.015)
+
+
+def _glp_sandwich_inputs(device):
+    width = 6656
+    x = torch.full((2, width), 0.125, dtype=torch.bfloat16, device=device)
+    residual = ((torch.arange(width, device=device) % 31 - 15) / 16).to(torch.bfloat16)
+    residual = torch.stack((residual, -residual))
+    w1 = torch.full_like(x[0], -0.5)
+    w2 = torch.full_like(x[0], 0.25)
+    # Exact FP32 dot products across warps, including both halves of each warp.
+    direction = torch.zeros(width, dtype=torch.float32, device=device)
+    direction[::832] = 0.25
+    direction[256::832] = -0.25
+    return x, residual, w1, w2, direction
+
+
+@pytest.mark.skipif(torch is None, reason="requires torch")
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "alphas,scale",
+    [
+        ([0.0, -0.0], 1.0),
+        ([0.9, 0.9], 0.75),
+        ([-0.9, -0.9], 1.0),
+        ([0.0, 0.9], 1.0),
+        ([0.9, -0.9], 0.0),
+    ],
+)
+def test_rank_one_glp_sandwich(device, alphas, scale):
+    if device == "cuda" and not muse_sm120_fusions.sm120_fusions_available():
+        pytest.skip("requires SM120 and the built CUDA extension")
+    x, residual, w1, w2, direction = _glp_sandwich_inputs(device)
+    alpha = torch.tensor(alphas, device=device)
+    dir_scale = torch.tensor([scale], device=device)
+    eps = 1e-5
+    sandwich = muse_sm120_fusions.muse_sandwich_gemma_rmsnorm_impl
+
+    baseline_out, baseline_res = sandwich(x, residual, w1, w2, eps, eps)
+    out, steered = sandwich(x, residual, w1, w2, eps, eps, direction, dir_scale, alpha)
+    empty, last = sandwich(x, residual, w1, None, eps, 0.0, direction, dir_scale, alpha)
+
+    norm = muse_sm120_fusions._gemma_rms_norm_ref
+    eager = (residual + norm(x, w1, eps)).float()
+    coeff = ((eager @ direction[:, None]) * dir_scale) * alpha[:, None]
+    eager = (eager - coeff * direction).to(residual.dtype)
+    torch.testing.assert_close(out, norm(eager, w2, eps), rtol=0, atol=1e-3)
+    assert torch.equal(steered.view(torch.uint8), eager.view(torch.uint8))
+    assert empty.numel() == 0
+    assert torch.equal(last.view(torch.uint8), steered.view(torch.uint8))
+    for row, row_alpha in enumerate(alphas):
+        if row_alpha == 0.0 or scale == 0.0:
+            assert torch.equal(out[row].view(torch.uint8), baseline_out[row].view(torch.uint8))
+            assert torch.equal(steered[row].view(torch.uint8), baseline_res[row].view(torch.uint8))
+
+
+@pytest.mark.skipif(torch is None, reason="requires torch")
+def test_glp_sandwich_cuda_graph_reuses_token_alpha():
+    if not muse_sm120_fusions.sm120_fusions_available():
+        pytest.skip("requires SM120 and the built CUDA extension")
+    x, residual, w1, w2, direction = _glp_sandwich_inputs("cuda")
+    sandwich = muse_sm120_fusions.muse_sandwich_gemma_rmsnorm_impl
+    dir_scale = torch.ones(1, device=x.device)
+    alpha_buffer = torch.zeros(8, device=x.device)
+    eps = 1e-5
+    sandwich(x, residual, w1, w2, eps, eps, direction, dir_scale, alpha_buffer[:2])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out, tap = sandwich(
+            x, residual, w1, w2, eps, eps, direction, dir_scale, alpha_buffer[:2]
+        )
+
+    for alpha in (torch.tensor([0.0, 0.9], device=x.device), torch.zeros(2, device=x.device)):
+        alpha_buffer[:2].copy_(alpha)
+        graph.replay()
+        expected = sandwich(x, residual, w1, w2, eps, eps, direction, dir_scale, alpha)
+        for actual, ref in zip((out, tap), expected):
+            assert torch.equal(actual.view(torch.uint8), ref.view(torch.uint8))
 
 
 if __name__ == "__main__":

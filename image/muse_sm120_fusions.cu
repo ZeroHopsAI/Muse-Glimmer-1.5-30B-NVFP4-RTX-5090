@@ -4,6 +4,9 @@
 //    vllm._custom_ops.scaled_fp4_quant with 128x4 swizzled FP8 scales).
 // 2. bf16x2-coalesced fused weightless QK-norm + NeoX RoPE (+ optional BF16
 //    paged KV cache insert into BLNHC layout).
+//
+// The fused norm and inline rank-one projection draw on tu95/pico-thor
+// (MIT), muse/kernels.cu and muse/abliterate.hpp.
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -81,7 +84,7 @@ __device__ __forceinline__ int64_t swizzled_sf_offset(int row, int blk_k) {
 // Adjacent lanes (2k, 2k+1) form one exact 16-element NVFP4 block in each half.
 // When DO_FP4_QUANT is true, gridDim.x = round_up(num_tokens, 128) so padding rows
 // zero their swizzled scale entries in-kernel without a separate cudaMemset.
-template <bool DO_FP4_QUANT>
+template <bool DO_FP4_QUANT, bool DO_GLP = false>
 __global__ void __launch_bounds__(416, 3)
 muse_sandwich_gemma_rmsnorm_6656_kernel(
     const __nv_bfloat16* __restrict__ x_in,
@@ -93,6 +96,9 @@ muse_sandwich_gemma_rmsnorm_6656_kernel(
     uint8_t* __restrict__ fp4_out,
     uint8_t* __restrict__ sf_out,
     const float* __restrict__ input_global_scale_inv,
+    const float* __restrict__ direction,
+    const float* __restrict__ dir_scale,
+    const float* __restrict__ token_alpha,
     int num_tokens,
     float eps1,
     float eps2) {
@@ -156,27 +162,65 @@ muse_sandwich_gemma_rmsnorm_6656_kernel(
     w1_0.raw = *reinterpret_cast<const uint4*>(w1 + col0);
     w1_1.raw = *reinterpret_cast<const uint4*>(w1 + col1);
 
-    float sq2 = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         __nv_bfloat16 h0 = __float2bfloat16(
             __bfloat162float(x0.v[i]) * inv_rms1 * (1.0f + __bfloat162float(w1_0.v[i])));
-        __nv_bfloat16 rn0 = __hadd(r0.v[i], h0);
-        r0.v[i] = rn0;
-        float rf0 = __bfloat162float(rn0);
-        sq2 = fmaf(rf0, rf0, sq2);
+        r0.v[i] = __hadd(r0.v[i], h0);
 
         __nv_bfloat16 h1 = __float2bfloat16(
             __bfloat162float(x1.v[i]) * inv_rms1 * (1.0f + __bfloat162float(w1_1.v[i])));
-        __nv_bfloat16 rn1 = __hadd(r1.v[i], h1);
-        r1.v[i] = rn1;
-        float rf1 = __bfloat162float(rn1);
-        sq2 = fmaf(rf1, rf1, sq2);
+        r1.v[i] = __hadd(r1.v[i], h1);
+    }
+
+    if constexpr (DO_GLP) {
+        const float alpha = token_alpha[row];
+        const float scale = dir_scale[0];
+        // Uniform across the CTA. Skipped rows retain the original BF16 bits.
+        if (alpha != 0.0f && scale != 0.0f) {
+            __shared__ float smem_coeff;
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dot = fmaf(__bfloat162float(r0.v[i]), direction[col0 + i], dot);
+                dot = fmaf(__bfloat162float(r1.v[i]), direction[col1 + i], dot);
+            }
+            dot = warp_reduce_sum(dot);
+            if (lane_id == 0) smem_warp[warp_id] = dot;
+            __syncthreads();
+            if (warp_id == 0) {
+                float partial = lane_id < NUM_WARPS ? smem_warp[lane_id] : 0.0f;
+                float total = warp_reduce_sum(partial);
+                if (lane_id == 0) smem_coeff = (total * scale) * alpha;
+            }
+            __syncthreads();
+            const float coeff = smem_coeff;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                // Match eager GLP's separately rounded FP32 multiply and subtract.
+                r0.v[i] = __float2bfloat16(__fsub_rn(
+                    __bfloat162float(r0.v[i]), __fmul_rn(coeff, direction[col0 + i])));
+                r1.v[i] = __float2bfloat16(__fsub_rn(
+                    __bfloat162float(r1.v[i]), __fmul_rn(coeff, direction[col1 + i])));
+            }
+        }
     }
 
     *reinterpret_cast<uint4*>(res_out + row_base + col0) = r0.raw;
     *reinterpret_cast<uint4*>(res_out + row_base + col1) = r1.raw;
 
+    if constexpr (!DO_FP4_QUANT) {
+        if (bf16_out == nullptr) return;  // Last layer on this pipeline stage.
+    }
+
+    float sq2 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float rf0 = __bfloat162float(r0.v[i]);
+        const float rf1 = __bfloat162float(r1.v[i]);
+        sq2 = fmaf(rf0, rf0, sq2);
+        sq2 = fmaf(rf1, rf1, sq2);
+    }
     sq2 = warp_reduce_sum(sq2);
     if (lane_id == 0) smem_warp[warp_id] = sq2;
     __syncthreads();
@@ -403,6 +447,42 @@ void muse_sandwich_gemma_rmsnorm_6656(
         nullptr,
         nullptr,
         nullptr,
+        nullptr,
+        nullptr,
+        nullptr,
+        num_tokens,
+        eps1,
+        eps2);
+}
+
+void muse_sandwich_gemma_rmsnorm_glp_6656(
+    const void* direction,
+    const void* dir_scale,
+    const void* token_alpha,
+    const void* x_in,
+    const void* res_in,
+    const void* w1,
+    const void* w2,
+    void* res_out,
+    void* bf16_out,
+    int num_tokens,
+    float eps1,
+    float eps2,
+    cudaStream_t stream) {
+    if (num_tokens <= 0) return;
+    muse_fusions::muse_sandwich_gemma_rmsnorm_6656_kernel<false, true><<<num_tokens, 416, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x_in),
+        static_cast<const __nv_bfloat16*>(res_in),
+        static_cast<const __nv_bfloat16*>(w1),
+        static_cast<const __nv_bfloat16*>(w2),
+        static_cast<__nv_bfloat16*>(res_out),
+        static_cast<__nv_bfloat16*>(bf16_out),
+        nullptr,
+        nullptr,
+        nullptr,
+        static_cast<const float*>(direction),
+        static_cast<const float*>(dir_scale),
+        static_cast<const float*>(token_alpha),
         num_tokens,
         eps1,
         eps2);
@@ -433,6 +513,9 @@ void muse_sandwich_gemma_rmsnorm_fp4_6656(
         static_cast<uint8_t*>(fp4_out),
         static_cast<uint8_t*>(sf_out),
         static_cast<const float*>(input_global_scale_inv),
+        nullptr,
+        nullptr,
+        nullptr,
         num_tokens,
         eps1,
         eps2);

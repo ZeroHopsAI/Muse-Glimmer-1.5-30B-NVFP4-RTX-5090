@@ -1,8 +1,8 @@
 """Use recipe CUDA kernels at the upstream Muse Glimmer fusion boundaries.
 
 Preserve weightless QK-norm + RoPE + BF16 KV insert and the 6656-wide sandwich
-norm + NVFP4 gate/up activation quantizer. The upstream MLP still handles
-SiLU + NVFP4 quantization at down_proj in eager and breakable CUDA graphs.
+norm + NVFP4 gate/up activation quantizer. Fuse rank-one GLP into the post-MLP
+sandwich. The upstream MLP still handles SiLU + NVFP4 quantization at down_proj.
 """
 
 from pathlib import Path
@@ -179,10 +179,18 @@ from vllm.models.muse_glimmer.common.kernels import (""",
         # Sandwich norms with baked +1 offset.""",
     )
     replace_once(
+        "        next_input_norm: GemmaRMSNorm | None = None,",
+        """        next_input_norm: GemmaRMSNorm | None = None,
+        glp: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,""",
+    )
+    replace_once(
         """        if fuse:
             x, residual = fused_sandwich_norm(""",
         """        use_sm120 = (
             self._use_sm120_sandwich
+            and x.ndim == 2
+            and x.shape[-1] == 6656
+            and x.shape == residual.shape
             and x.dtype == residual.dtype == torch.bfloat16
             and post.weight.dtype == pre.weight.dtype == torch.bfloat16
         )
@@ -192,8 +200,7 @@ from vllm.models.muse_glimmer.common.kernels import (""",
         gate_up = self.mlp.gate_up_proj
         in_scale_inv = getattr(gate_up, "input_global_scale_inv", None)
         if (
-            fuse
-            and use_sm120
+            use_sm120
             and get_input_quant_key(gate_up) == kNvfp4Dynamic
             and in_scale_inv is not None
             and gate_up.input_size_per_partition == 6656
@@ -209,12 +216,42 @@ from vllm.models.muse_glimmer.common.kernels import (""",
             )
             x = QuantizedActivation(fp4, scales, x.dtype, x.shape, kNvfp4Dynamic)
             del fp4, scales
-        elif fuse:
+        elif fuse and (glp is None or use_sm120):
             x, residual = sandwich(""",
     )
     replace_once(
-        "            normalized, hidden_states = fused_sandwich_norm(",
-        "            normalized, hidden_states = sandwich(",
+        """        if next_input_norm is not None:
+            normalized, hidden_states = fused_sandwich_norm(""",
+        """        if glp is None and next_input_norm is not None:
+            normalized, hidden_states = sandwich(""",
+    )
+    replace_once(
+        "        return residual + post(x), residual",
+        """        if (
+            use_sm120
+            and x.shape == residual.shape
+            and x.dtype == post.weight.dtype == torch.bfloat16
+            and (next_input_norm is None or next_input_norm.weight.dtype == torch.bfloat16)
+            and (glp is None or glp[0].shape[0] == 1)
+        ):
+            glp_args = () if glp is None else (glp[0][0], glp[1], glp[2])
+            normalized, hidden_states = torch.ops.vllm.muse_sandwich_gemma_rmsnorm(
+                x,
+                residual,
+                post.weight,
+                next_input_norm.weight if next_input_norm is not None else None,
+                post.variance_epsilon,
+                next_input_norm.variance_epsilon if next_input_norm is not None else 0.0,
+                *glp_args,
+            )
+            return hidden_states, normalized if next_input_norm is not None else residual
+
+        hidden_states = residual + post(x)
+        if glp is not None:
+            hidden_states = _muse_sm120_fusions.apply_glp(hidden_states, *glp)
+        if next_input_norm is not None:
+            residual = next_input_norm(hidden_states)
+        return hidden_states, residual""",
     )
 
     path.write_text(source)

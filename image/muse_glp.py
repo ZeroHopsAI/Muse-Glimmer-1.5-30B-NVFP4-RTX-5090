@@ -58,7 +58,7 @@ class GLPSteeringSpec:
 
     path: str
     stack: torch.Tensor
-    dir_scales: torch.Tensor
+    dir_scales: torch.Tensor  # [layer, direction], zero for excluded layers
     alpha: float
     matched_layers: tuple[int, ...]
     rank: int
@@ -355,10 +355,8 @@ def load_glp_vector(
         raise ValueError(
             f"{path}: invalid glp.dir_scales={raw_scales!r} for rank {rank_declared}"
         )
-    padded_scales = scales + [1.0] * (MAX_RANK - len(scales))
-
     selected = parse_layer_spec(layers_override)
-    stack = torch.zeros((num_layers, MAX_RANK, hidden_size), dtype=torch.float32)
+    stack = torch.zeros((num_layers, rank_declared, hidden_size), dtype=torch.float32)
     matched: list[int] = []
     for layer_id in sorted(grouped):
         if selected is not None and layer_id not in selected:
@@ -388,10 +386,12 @@ def load_glp_vector(
             f"{path}: GLP layer filter {layers_override!r} matched no layers"
         )
 
+    dir_scales = torch.zeros((num_layers, rank_declared), dtype=torch.float32)
+    dir_scales[matched] = torch.tensor(scales, dtype=torch.float32)
     return GLPSteeringSpec(
         path=path,
         stack=stack,
-        dir_scales=torch.tensor(padded_scales, dtype=torch.float32),
+        dir_scales=dir_scales,
         alpha=alpha,
         matched_layers=tuple(matched),
         rank=rank_declared,

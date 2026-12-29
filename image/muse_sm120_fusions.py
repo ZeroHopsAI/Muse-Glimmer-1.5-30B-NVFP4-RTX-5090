@@ -1,5 +1,5 @@
 """Python custom-op wrappers for SM120 bit-faithful Muse Glimmer 1.5 fusions:
-1. muse_sandwich_gemma_rmsnorm (BF16 output)
+1. muse_sandwich_gemma_rmsnorm (BF16 output, optional rank-one GLP)
 2. muse_sandwich_gemma_rmsnorm_fp4 (fused NVFP4 activation + 128x4 swizzled scale)
 3. muse_qknorm_rope_kv_insert (fused weightless QK-norm + NeoX RoPE + BF16 paged KV insert)
 4. muse_qknorm_nope (fused weightless QK-norm for NoPE global layers)
@@ -39,6 +39,9 @@ def _load_lib():
         ctypes.c_float,
         ctypes.c_void_p,
     ]
+    lib.muse_sandwich_gemma_rmsnorm_glp_6656.argtypes = (
+        [ctypes.c_void_p] * 3 + lib.muse_sandwich_gemma_rmsnorm_6656.argtypes
+    )
     lib.muse_sandwich_gemma_rmsnorm_fp4_6656.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -103,14 +106,41 @@ def _gemma_rms_norm_ref(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.T
     return (xf * inv * (w.float() + 1.0)).to(x.dtype)
 
 
+def apply_glp(
+    hidden: torch.Tensor,
+    directions: torch.Tensor,
+    dir_scales: torch.Tensor,
+    token_alpha: torch.Tensor,
+) -> torch.Tensor:
+    h = hidden.float()
+    coeff = h @ directions.transpose(0, 1)
+    alpha = token_alpha.unsqueeze(-1)
+    projection = ((coeff * dir_scales) * alpha) @ directions
+    steered = (h - projection).to(hidden.dtype)
+    return torch.where((alpha != 0) & dir_scales.ne(0).any(), steered, hidden)
+
+
 def muse_sandwich_gemma_rmsnorm_impl(
     x: torch.Tensor,
     residual: torch.Tensor,
     w1: torch.Tensor,
-    w2: torch.Tensor,
+    w2: torch.Tensor | None,
     eps1: float,
     eps2: float,
+    direction: torch.Tensor | None = None,
+    dir_scale: torch.Tensor | None = None,
+    token_alpha: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the next normalized input (empty without w2) and the residual."""
+    if direction is not None:
+        assert dir_scale is not None and token_alpha is not None
+        assert direction.shape == (x.shape[-1],)
+        assert dir_scale.shape == (1,) and token_alpha.shape == (x.shape[0],)
+        assert all(
+            t.dtype == torch.float32 and t.device == x.device
+            for t in (direction, dir_scale, token_alpha)
+        )
+
     lib = _load_lib()
     if (
         lib is not None
@@ -118,7 +148,7 @@ def muse_sandwich_gemma_rmsnorm_impl(
         and x.dtype == torch.bfloat16
         and residual.dtype == torch.bfloat16
         and w1.dtype == torch.bfloat16
-        and w2.dtype == torch.bfloat16
+        and (w2 is None or w2.dtype == torch.bfloat16)
         and x.ndim == 2
         and x.shape[-1] == 6656
         and residual.shape == x.shape
@@ -128,23 +158,37 @@ def muse_sandwich_gemma_rmsnorm_impl(
         if not residual.is_contiguous():
             residual = residual.contiguous()
         res_out = torch.empty_like(residual)
-        bf16_out = torch.empty_like(x)
+        bf16_out = torch.empty_like(x) if w2 is not None else x.new_empty((0,))
         stream = torch.cuda.current_stream(x.device).cuda_stream
-        lib.muse_sandwich_gemma_rmsnorm_6656(
+        launch_args = (
             x.data_ptr(),
             residual.data_ptr(),
             w1.data_ptr(),
-            w2.data_ptr(),
+            w2.data_ptr() if w2 is not None else None,
             res_out.data_ptr(),
-            bf16_out.data_ptr(),
+            bf16_out.data_ptr() if w2 is not None else None,
             x.shape[0],
             float(eps1),
             float(eps2),
             stream,
         )
+        if direction is None:
+            lib.muse_sandwich_gemma_rmsnorm_6656(*launch_args)
+        else:
+            direction = direction.contiguous()
+            dir_scale = dir_scale.contiguous()
+            token_alpha = token_alpha.contiguous()
+            lib.muse_sandwich_gemma_rmsnorm_glp_6656(
+                direction.data_ptr(),
+                dir_scale.data_ptr(),
+                token_alpha.data_ptr(),
+                *launch_args,
+            )
         return bf16_out, res_out
     res_out = residual + _gemma_rms_norm_ref(x, w1, eps1)
-    bf16_out = _gemma_rms_norm_ref(res_out, w2, eps2)
+    if direction is not None:
+        res_out = apply_glp(res_out, direction.unsqueeze(0), dir_scale, token_alpha)
+    bf16_out = _gemma_rms_norm_ref(res_out, w2, eps2) if w2 is not None else x.new_empty((0,))
     return bf16_out, res_out
 
 
@@ -152,11 +196,17 @@ def muse_sandwich_gemma_rmsnorm_fake(
     x: torch.Tensor,
     residual: torch.Tensor,
     w1: torch.Tensor,
-    w2: torch.Tensor,
+    w2: torch.Tensor | None,
     eps1: float,
     eps2: float,
+    direction: torch.Tensor | None = None,
+    dir_scale: torch.Tensor | None = None,
+    token_alpha: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return torch.empty_like(x), torch.empty_like(residual)
+    return (
+        torch.empty_like(x) if w2 is not None else x.new_empty((0,)),
+        torch.empty_like(residual),
+    )
 
 
 def muse_sandwich_gemma_rmsnorm_fp4_impl(
