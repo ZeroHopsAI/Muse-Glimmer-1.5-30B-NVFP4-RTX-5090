@@ -1,0 +1,108 @@
+--- a/vllm/v1/attention/backends/flashinfer.py
++++ b/vllm/v1/attention/backends/flashinfer.py
+@@ -401,6 +401,22 @@
+ _FLASHINFER_NVFP4_XQA_DECODE_KERNEL = FlashInferNVFP4XQADecodeKernel()
+ 
+ 
++class MuseSm120CuteDecodeKernel(VllmJitKernel[int]):
++    def get_warmup_keys(self, max_q_len: int) -> list[int]:
++        return list(range(1, min(16, max_q_len) + 1))
++
++    def compile(self, compile_key: int) -> None:
++        from .muse_sm120_cute_nvfp4_decode.backend import sm120_sm_count
++        from .muse_sm120_cute_nvfp4_decode.kernel import get_kernels
++
++        device = torch.device("cuda", torch.accelerator.current_device_index())
++        sm120_sm_count(device)
++        get_kernels(compile_key, device)
++
++
++_MUSE_SM120_CUTE_DECODE_KERNEL = MuseSm120CuteDecodeKernel()
++
++
+ def _fill_mixed_causal_metadata(
+     query_start_loc: torch.Tensor,
+     seq_lens: torch.Tensor,
+@@ -1139,6 +1155,9 @@
+     mask: torch.Tensor | None = None
+     """Packed XQA draft mask."""
+ 
++    use_sm120_cute: bool = False
++    """Opted-in causal chain metadata. The layer and tensor guards run in forward."""
++
+     dcp_query_start_loc: torch.Tensor | None = None
+     """Decode query boundaries for masking empty DCP shards during reduction."""
+ 
+@@ -1477,6 +1496,16 @@
+         if self.use_trtllm_dcp_prefill:
+             logger.info_once("Using the trtllm-gen context kernel for DCP prefill.")
+         self.has_sinks = self.global_hyperparameters.has_sinks
++        self.use_sm120_cute = (
++            os.environ.get("VLLM_MUSE_NVFP4_DECODE_BACKEND") == "sm120_cute"
++            and self.use_xqa
++            and self.is_kvcache_nvfp4
++            and self._tree_decode_mask is None
++            and self.q_data_type_decode == torch.bfloat16
++            and (self.page_size, self.head_dim, self.num_qo_heads, self.num_kv_heads)
++            == (64, 128, 32, 2)
++            and current_platform.is_device_capability(120)
++        )
+         if self.has_sinks and (self.nvfp4_fa2 or not FlashInferBackend.supports_sink()):
+             raise NotImplementedError(
+                 "FlashInfer backend currently does not support attention "
+@@ -1500,6 +1529,12 @@
+                 ),
+                 max_q_len=self.reorder_batch_threshold,
+             )
++            if self.use_sm120_cute and any(
++                p.window_left == -1 for p in per_layer_parameters.values()
++            ):
++                _MUSE_SM120_CUTE_DECODE_KERNEL.register_warmup(
++                    max_q_len=self.reorder_batch_threshold
++                )
+ 
+         layers = vllm_config.compilation_config.static_forward_context
+         self.use_doc_segments = any(
+@@ -2653,6 +2688,9 @@
+                     q_len_per_req=q_len_per_req,
+                     q_cu_seq_lens=q_cu_seq_lens,
+                     mask=decode_mask,
++                    use_sm120_cute=(
++                        self.use_sm120_cute and tree_masks is None and causal is True
++                    ),
+                     dcp_query_start_loc=(
+                         qo_indptr[: num_decodes + 1] if self.use_dcp else None
+                     ),
+@@ -3569,6 +3607,32 @@
+                 if decode_with_xqa:
+                     q_len_per_req: int | None = attn_metadata.decode.q_len_per_req
+ 
++                    if (
++                        attn_metadata.decode.use_sm120_cute
++                        and self.is_kvcache_nvfp4
++                        and self.window_left == -1
++                        and self.sinks is None
++                        and not self.logits_soft_cap
++                        and attn_metadata.decode.q_cu_seq_lens is None
++                        and 1 <= q_len_per_req <= 16
++                    ):
++                        from .muse_sm120_cute_nvfp4_decode.backend import try_decode
++
++                        assert nvfp4_kv_data is not None
++                        assert nvfp4_kv_block_scales is not None
++                        if try_decode(
++                            decode_query,
++                            nvfp4_kv_data,
++                            nvfp4_kv_block_scales,
++                            block_tables_decode,
++                            seq_lens_decode,
++                            output_padded[:decode_query_tokens],
++                            q_len_per_req,
++                            bmm1_scale,
++                            self.bmm2_scale,
++                        ):
++                            return output_padded
++
+                     flashinfer_xqa_batch_decode_with_kv_cache(
+                         query=decode_query,
+                         kv_cache=(

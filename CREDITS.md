@@ -22,6 +22,7 @@ This recipe builds on work from the following projects and contributors:
 - **aktor-lab:** The two-stage DFlash-2 head was inspired by [aktor-lab/Muse-Glimmer-1.5-30B-Hyperflare](https://github.com/aktor-lab/Muse-Glimmer-1.5-30B-Hyperflare) (Apache 2.0).
 - **FlashInfer:** [flashinfer-ai/flashinfer](https://github.com/flashinfer-ai/flashinfer) attention and GEMM kernels.
 - **FlashInfer MXFP8 backport:** [PR #11292](https://github.com/flashinfer-ai/flashinfer/pull/11292) by pengyanai for large-M SM12x cuDNN dispatch ranking ([Apache 2.0](image/LICENSE-Apache-2.0)).
+- **FlashInfer SM120 NVFP4 decode:** CuTe-DSL kernel by @emcthye with Muse adaptations for strided pages and global scales. [PR #11414](https://github.com/flashinfer-ai/flashinfer/pull/11414), [Apache 2.0](image/LICENSE-Apache-2.0).
 - **Matt Suiche:** optional GLP v3 steering vector [msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP](https://huggingface.co/msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP).
 - **tu95/pico-thor:** fused norm and inline projection ideas from `muse/kernels.cu` and `muse/abliterate.hpp` in [tu95/pico-thor](https://github.com/tu95/pico-thor) (MIT).
 - **NevermindNilas and ApatheticMioz:** `current_date` pinning idea from [NevermindNilas/glimmer-turbo at `b8068df`](https://github.com/NevermindNilas/glimmer-turbo/commit/b8068df) (MIT) and [ApatheticMioz/glimmer-turbo-win](https://github.com/ApatheticMioz/glimmer-turbo-win) (MIT).

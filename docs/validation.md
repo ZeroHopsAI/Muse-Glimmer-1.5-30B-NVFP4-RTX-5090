@@ -318,3 +318,22 @@ docker run --rm --gpus "device=${GPU:-0}" --network none \
   -v "$PWD:/repo:ro" -w /repo --entrypoint python3 "$IMAGE" \
   -B scripts/benchmark_swa.py
 ```
+
+## Test SM120 CuTe NVFP4 decode
+
+Build the candidate image and set `IMAGE=muse-glimmer-1.5-30b-nvfp4-rtx5090:issue-13`.
+Run the kernel checks on the reserved SM120 GPU.
+
+```bash
+docker run --rm --gpus "device=${GPU:-0}" --network none \
+  -v "$PWD:/repo:ro" -w /repo --entrypoint python3 "$IMAGE" \
+  -B -m pytest -p no:cacheprovider -v tests/test_sm120_cute_nvfp4_decode.py \
+  tests/test_sm120_nvfp4_prefill.py tests/test_dflash2_tree.py
+```
+
+Set `NVFP4_DECODE_BACKEND=sm120_cute` to opt in on this image. The backend
+reads the existing NVFP4 pages in place for causal, global, uniform BF16
+decode with up to 16 query tokens per request. Tree batches, ragged batches,
+wider queries, and unsupported layouts use XQA. The split and merge kernels
+use the GPU sequence lengths on each CUDA graph replay. The test replays one
+graph through the 1M-token limit and compares against eager and FP32.

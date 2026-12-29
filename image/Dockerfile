@@ -152,3 +152,14 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/suffix/config.py" \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/suffix/speculator.py"; \
     rm /tmp/patch_suffix_cascade.patch
+
+COPY LICENSE-Apache-2.0 /usr/local/share/licenses/muse-sm120-cute-decode/LICENSE
+COPY muse_sm120_cute_nvfp4_decode /tmp/muse_sm120_cute_nvfp4_decode
+COPY patch_sm120_cute_nvfp4_decode.patch /tmp/
+RUN set -eux; \
+    SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
+    BACKENDS="${SITE_PACKAGES}/vllm/v1/attention/backends"; \
+    mv /tmp/muse_sm120_cute_nvfp4_decode "${BACKENDS}/"; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_sm120_cute_nvfp4_decode.patch; \
+    python3 -m py_compile "${BACKENDS}/flashinfer.py" "${BACKENDS}"/muse_sm120_cute_nvfp4_decode/*.py; \
+    rm /tmp/patch_sm120_cute_nvfp4_decode.patch

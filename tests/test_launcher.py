@@ -63,6 +63,25 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             return run.stdout.rstrip("\0").split("\0")
 
+    def test_nvfp4_decode_backend(self):
+        def args(**options):
+            args = self.launch(**options)
+            args[args.index("--name") + 1] = "test-container"
+            return [
+                arg for arg in args if not arg.startswith("muse-glimmer.client-pid=")
+            ]
+
+        default = args()
+        self.assertIn("VLLM_MUSE_NVFP4_DECODE_BACKEND=xqa", default)
+        self.assertEqual(args(NVFP4_DECODE_BACKEND="xqa"), default)
+        cute = default.copy()
+        cute[cute.index("VLLM_MUSE_NVFP4_DECODE_BACKEND=xqa")] = (
+            "VLLM_MUSE_NVFP4_DECODE_BACKEND=sm120_cute"
+        )
+        self.assertEqual(args(NVFP4_DECODE_BACKEND="sm120_cute"), cute)
+        for value in ("auto", "SM120_CUTE", "xqa sm120_cute"):
+            self.launch(fail="NVFP4_DECODE_BACKEND", NVFP4_DECODE_BACKEND=value)
+
     def test_native_defaults_and_cache(self):
         args = self.launch()
         self.assertNotIn("--scheduler-cls", args)

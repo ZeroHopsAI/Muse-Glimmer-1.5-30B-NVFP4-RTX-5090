@@ -91,6 +91,7 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 | `DFLASH_TOKENS` | `15` | Draft length (`0` disables speculative decoding) |
 | `GPU_UTIL` | `0.95` | vLLM GPU memory utilization |
 | `NVFP4_NATIVE_PREFILL` | `2` | Two-pass SM120 global prefill. Use `1` for single-pass or `0` for stock FlashInfer FA2. |
+| `NVFP4_DECODE_BACKEND` | `xqa` | Use `sm120_cute` on an SM120 build with the experimental global NVFP4 decode backend. Tree, ragged, and wider decode use XQA. |
 | `SM120_FUSIONS` | `1` | Target CUDA fusions. `0` uses stock ops and a separate compile cache. |
 | `PREFILL_YIELD` | `off` | `short` lets other work progress during long prefills |
 | `PREFIX_CACHE_RETENTION_INTERVAL` | `0` | Save SWA checkpoints every N prompt tokens for edits. Use multiples of 64. |
