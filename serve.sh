@@ -25,6 +25,7 @@ VIT_CUDAGRAPH="${VIT_CUDAGRAPH:-0}"
 VIT_CUDAGRAPH_MAX_TOKENS="${VIT_CUDAGRAPH_MAX_TOKENS:-}"
 DFLASH_TREE="${DFLASH_TREE:-0}"
 DFLASH_TOKENS="${DFLASH_TOKENS:-15}"
+DFLASH_TOKENS_PER_BATCH_SIZE="${DFLASH_TOKENS_PER_BATCH_SIZE:-}"
 DFLASH_TWO_STAGE_HEAD="${DFLASH_TWO_STAGE_HEAD:-1}"
 SUFFIX_CASCADE="${SUFFIX_CASCADE:-0}"
 SUFFIX_CASCADE_TOKENS="${SUFFIX_CASCADE_TOKENS:-}"
@@ -78,6 +79,51 @@ fi
 [[ "$DFLASH_TOKENS" =~ ^(0|[1-9][0-9]*)$ ]] || die "DFLASH_TOKENS must be a non-negative decimal integer without leading zeros"
 [[ "$DFLASH_TWO_STAGE_HEAD" =~ ^[01]$ ]] || die "DFLASH_TWO_STAGE_HEAD must be 0 or 1"
 [[ "$SUFFIX_CASCADE" =~ ^(0|1|skip)$ ]] || die "SUFFIX_CASCADE must be 0, 1, or skip"
+if [[ -n "$DFLASH_TOKENS_PER_BATCH_SIZE" ]]; then
+  [[ "${DFLASH:-1}" != 0 && "$DFLASH_TOKENS" != 0 ]] \
+    || die "DFLASH_TOKENS_PER_BATCH_SIZE requires DFlash-2 with positive DFLASH_TOKENS"
+  [[ "$DFLASH_TREE" == 0 ]] || die "DFLASH_TOKENS_PER_BATCH_SIZE conflicts with DFLASH_TREE=1"
+  [[ "$SUFFIX_CASCADE" == 0 ]] || die "DFLASH_TOKENS_PER_BATCH_SIZE conflicts with SUFFIX_CASCADE=$SUFFIX_CASCADE"
+  [[ "${MAX_NUM_SEQS:-4}" =~ ^[1-9][0-9]*$ ]] \
+    || die "DFLASH_TOKENS_PER_BATCH_SIZE requires a positive decimal MAX_NUM_SEQS without leading zeros"
+  command -v python3 >/dev/null || die "DFLASH_TOKENS_PER_BATCH_SIZE requires python3 on the host"
+  DFLASH_TOKENS_PER_BATCH_SIZE="$(python3 -I - "$DFLASH_TOKENS_PER_BATCH_SIZE" "$DFLASH_TOKENS" <<'PY'
+import json
+import sys
+
+value, draft_tokens = sys.argv[1:]
+try:
+    cap = int(draft_tokens)
+    if value in ("auto", "taper"):
+        schedule = [
+            [start, end, min(k, cap)]
+            for start, end, k in ((1, 2, 15), (3, 4, 11), (5, 8, 7))
+        ]
+    else:
+        schedule = json.loads(value)
+except (ValueError, RecursionError):
+    sys.exit("Expected auto, taper, or a valid JSON schedule with integer values")
+
+if not isinstance(schedule, list) or not schedule:
+    sys.exit("Expected a non-empty JSON array of [min_batch, max_batch, k] entries")
+for entry in schedule:
+    if not isinstance(entry, list) or len(entry) != 3 or any(type(n) is not int for n in entry):
+        sys.exit("Each [min_batch, max_batch, k] entry must contain exactly three integers")
+    start, end, k = entry
+    if not 1 <= start <= end:
+        sys.exit("Each batch-size range must satisfy 1 <= min_batch <= max_batch")
+    if not 0 <= k <= cap:
+        sys.exit("Each k must satisfy 0 <= k <= DFLASH_TOKENS")
+
+schedule.sort(key=lambda entry: entry[0])
+if schedule[0][0] != 1:
+    sys.exit("The first batch-size range must start at 1")
+if any(left[1] >= right[0] for left, right in zip(schedule, schedule[1:])):
+    sys.exit("Batch-size ranges must not overlap")
+print(json.dumps(schedule, separators=(",", ":")))
+PY
+  )" || die "Invalid DFLASH_TOKENS_PER_BATCH_SIZE"
+fi
 if [[ -n "$SUFFIX_CASCADE_TOKENS" ]]; then
   [[ "$SUFFIX_CASCADE_TOKENS" =~ ^(1[5-9]|[2-5][0-9]|6[0-4])$ ]] \
     || die "SUFFIX_CASCADE_TOKENS must be an integer from 15 to 64"
@@ -282,6 +328,8 @@ if [[ "$DFLASH_TOKENS" != 0 ]]; then
       SPEC_TOKENS="${SUFFIX_CASCADE_TOKENS:-32}"
       SPEC_CONFIG_EXTRA+=",\"num_speculative_tokens_per_batch_size\":[[1,2,$SPEC_TOKENS],[3,8,15]]"
     fi
+  elif [[ -n "$DFLASH_TOKENS_PER_BATCH_SIZE" ]]; then
+    SPEC_CONFIG_EXTRA=",\"num_speculative_tokens_per_batch_size\":$DFLASH_TOKENS_PER_BATCH_SIZE"
   fi
   [[ -f "$DRAFT_DIR/.installed-revision" && "$(cat "$DRAFT_DIR/.installed-revision")" == "$DRAFT_REVISION" ]] \
     || die "Run $SCRIPT_DIR/install.sh first (missing drafter $DRAFT_REPO@$DRAFT_REVISION)"

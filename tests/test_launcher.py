@@ -142,6 +142,74 @@ class LauncherTests(unittest.TestCase):
             self.assertIn(("-e", f"{flag}={value}"), zip(args, args[1:]))
         self.launch(fail="DFLASH_TWO_STAGE_HEAD must be 0 or 1", DFLASH_TWO_STAGE_HEAD="yes")
 
+    def test_dflash_batch_schedule_disabled_preserves_speculative_config(self):
+        flag = "--speculative-config"
+        baseline = ('{"method":"dflash","model":"/models/Muse-Glimmer-1.5-30B-NVFP4-assistant",'
+                    '"num_speculative_tokens":15,"draft_sample_method":"probabilistic",'
+                    '"draft_temperature_scale":1.0,"rejection_sample_method":"block"}')
+        for options in ({}, {"DFLASH_TOKENS_PER_BATCH_SIZE": ""}):
+            with self.subTest(**options):
+                args = self.launch(**options)
+                self.assertEqual(args[args.index(flag) + 1], baseline)
+
+    def test_dflash_batch_schedule_ladder(self):
+        flag = "--speculative-config"
+        ladder = "[[1,2,15],[3,4,11],[5,8,7]]"
+        for batch_size in ("4", "8"):
+            for value in (ladder, "auto", "taper"):
+                with self.subTest(batch_size=batch_size, value=value):
+                    args = self.launch(MAX_NUM_SEQS=batch_size, DFLASH_TOKENS_PER_BATCH_SIZE=value)
+                    spec = json.loads(args[args.index(flag) + 1])
+                    self.assertEqual(spec["num_speculative_tokens"], 15)
+                    self.assertEqual(spec["num_speculative_tokens_per_batch_size"], json.loads(ladder))
+
+    def test_dflash_batch_schedule_caps_auto_and_normalizes_json(self):
+        flag = "--speculative-config"
+        field = "num_speculative_tokens_per_batch_size"
+        for value, expected in (
+            ("auto", "[[1,2,9],[3,4,9],[5,8,7]]"),
+            (" [ [5, 8, 0], [1, 2, 7] ] ", "[[1,2,7],[5,8,0]]"),
+        ):
+            with self.subTest(value=value):
+                args = self.launch(DFLASH_TOKENS="9", DFLASH_TOKENS_PER_BATCH_SIZE=value)
+                raw_spec = args[args.index(flag) + 1]
+                self.assertIn(f'"{field}":{expected}', raw_spec)
+                self.assertEqual(json.loads(raw_spec)["num_speculative_tokens"], 9)
+
+    def test_dflash_batch_schedule_rejects_invalid_values(self):
+        for value, error in (
+            ("[[1,2,15]", "valid JSON schedule"),
+            ("{}", "non-empty JSON array"),
+            ("[]", "non-empty JSON array"),
+            ("[[1,2]]", "exactly three integers"),
+            ('[[1,2,"7"]]', "exactly three integers"),
+            ("[[1,2,7.0]]", "exactly three integers"),
+            ("[[1,2,true]]", "exactly three integers"),
+            ("[[1,2,NaN]]", "exactly three integers"),
+            ("[[0,2,7]]", "1 <= min_batch <= max_batch"),
+            ("[[2,1,7]]", "1 <= min_batch <= max_batch"),
+            ("[[2,4,7]]", "first batch-size range must start at 1"),
+            ("[[1,3,7],[3,4,7]]", "must not overlap"),
+            ("[[1,2,-1]]", "0 <= k <= DFLASH_TOKENS"),
+            ("[[1,2,16]]", "0 <= k <= DFLASH_TOKENS"),
+        ):
+            with self.subTest(value=value):
+                self.launch(fail=error, DFLASH_TOKENS_PER_BATCH_SIZE=value)
+        self.launch(fail="0 <= k <= DFLASH_TOKENS", DFLASH_TOKENS="7",
+                    DFLASH_TOKENS_PER_BATCH_SIZE="[[1,2,8]]")
+
+    def test_dflash_batch_schedule_rejects_conflicting_options(self):
+        for options, error in (
+            ({"DFLASH": "0"}, "requires DFlash-2"),
+            ({"DFLASH_TOKENS": "0"}, "positive DFLASH_TOKENS"),
+            ({"DFLASH_TREE": "1"}, "conflicts with DFLASH_TREE=1"),
+            ({"SUFFIX_CASCADE": "1"}, "conflicts with SUFFIX_CASCADE=1"),
+            ({"SUFFIX_CASCADE": "skip"}, "conflicts with SUFFIX_CASCADE=skip"),
+            ({"MAX_NUM_SEQS": "0"}, "positive decimal MAX_NUM_SEQS"),
+        ):
+            with self.subTest(**options):
+                self.launch(fail=error, DFLASH_TOKENS_PER_BATCH_SIZE="auto", **options)
+
     def test_suffix_cascade_disabled_preserves_dflash_and_offload(self):
         opts = dict(DFLASH_TREE="1", DFLASH_TWO_STAGE_HEAD="1", KV_OFFLOAD_GIB="8")
         # Docker names and client PID labels vary between launcher processes.

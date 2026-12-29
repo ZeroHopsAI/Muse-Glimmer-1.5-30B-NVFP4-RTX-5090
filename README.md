@@ -108,6 +108,15 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 
 See [serve.sh](serve.sh) for `NVFP4_MLP_BACKEND`, `NVFP4_W4A16_BACKEND`, `SPLIT_SWA`, `NVFP4_SPLIT_KV_MIN_TOKENS`, `MIN_FREE_MIB`, and other overrides.
 
+### Optional DFlash-2 batch taper
+
+`DFLASH_TOKENS_PER_BATCH_SIZE=auto` (or `taper`) uses 15 drafts at batch
+sizes 1–2, 11 at 3–4, and 7 at 5–8, capped by `DFLASH_TOKENS`. The
+default is empty and uses a fixed draft length. The taper requires host
+Python 3. For single-stream decode near 1M context, use static
+`DFLASH_TOKENS=7`. See [validation](docs/validation.md#check-the-dflash-2-batch-taper)
+for custom schedules and compatible settings.
+
 ### Interactive latency and document edits
 
 `PREFILL_YIELD=short ./start.sh` lets waiting requests use free slots at prefill

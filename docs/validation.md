@@ -197,6 +197,27 @@ docker run --rm --network none -e NVIDIA_VISIBLE_DEVICES=void \
 The tokenizer mount lets the prompt token cache and reasoning parser tests
 compare against the installed Muse tokenizer. Without it they are skipped.
 
+## Check the DFlash-2 batch taper
+
+On v6, compare `DFLASH_TOKENS_PER_BATCH_SIZE=` with
+`DFLASH_TOKENS_PER_BATCH_SIZE=auto` (alias `taper`). Keep `DFLASH_TOKENS=15`
+on both launches. Run paired decode cases at client concurrency 1, 4, and 8.
+Use `MAX_NUM_SEQS=4` for the one- and four-stream cases and `MAX_NUM_SEQS=8`
+for eight streams. Compare `wall_tps` and per-stream `decode_tps`, and repeat
+the serial quality gate with the same cache mode.
+
+The preset sets one draft length for each scheduled batch and caps it at
+`DFLASH_TOKENS`. Custom schedules use JSON such as
+`DFLASH_TOKENS_PER_BATCH_SIZE='[[1,4,15],[5,8,7]]'`. Ranges are inclusive
+and disjoint and must start at batch size 1. A range can set K to 0 to skip
+speculation. vLLM clips the schedule to `MAX_NUM_SEQS` and carries the
+previous K through gaps and beyond the final range. The launcher rejects
+the schedule with `DFLASH=0`, `DFLASH_TOKENS=0`, `DFLASH_TREE=1`, or any
+enabled `SUFFIX_CASCADE` mode.
+
+For single-stream decode near 1M context, compare static `DFLASH_TOKENS=7`
+with `15` and leave the batch taper empty. Keep 15 for short single-stream decode.
+
 ## Check the GPU suffix cascade
 
 Run under a GPU queue grant with the candidate image tag in `IMAGE`.
