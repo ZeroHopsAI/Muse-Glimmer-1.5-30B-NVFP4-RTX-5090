@@ -72,13 +72,13 @@ class LauncherTests(unittest.TestCase):
             ]
 
         default = args()
-        self.assertIn("VLLM_MUSE_NVFP4_DECODE_BACKEND=xqa", default)
-        self.assertEqual(args(NVFP4_DECODE_BACKEND="xqa"), default)
-        cute = default.copy()
-        cute[cute.index("VLLM_MUSE_NVFP4_DECODE_BACKEND=xqa")] = (
-            "VLLM_MUSE_NVFP4_DECODE_BACKEND=sm120_cute"
+        self.assertIn("VLLM_MUSE_NVFP4_DECODE_BACKEND=sm120_cute", default)
+        self.assertEqual(args(NVFP4_DECODE_BACKEND="sm120_cute"), default)
+        xqa = default.copy()
+        xqa[xqa.index("VLLM_MUSE_NVFP4_DECODE_BACKEND=sm120_cute")] = (
+            "VLLM_MUSE_NVFP4_DECODE_BACKEND=xqa"
         )
-        self.assertEqual(args(NVFP4_DECODE_BACKEND="sm120_cute"), cute)
+        self.assertEqual(args(NVFP4_DECODE_BACKEND="xqa"), xqa)
         for value in ("auto", "SM120_CUTE", "xqa sm120_cute"):
             self.launch(fail="NVFP4_DECODE_BACKEND", NVFP4_DECODE_BACKEND=value)
 
@@ -104,6 +104,10 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(args[args.index(flag) + 1], value)
         spec = json.loads(args[args.index("--speculative-config") + 1])
         self.assertEqual(spec["num_speculative_tokens"], 15)
+        self.assertEqual(
+            spec["num_speculative_tokens_per_batch_size"],
+            [[1, 2, 15], [3, 4, 11], [5, 8, 7]],
+        )
         self.assertEqual(spec["rejection_sample_method"], "block")
         self.assertEqual(spec["draft_sample_method"], "probabilistic")
         self.assertNotIn("dflash2_selector", spec)
@@ -117,6 +121,7 @@ class LauncherTests(unittest.TestCase):
         args = self.launch(DFLASH_TREE="1")
         spec = json.loads(args[args.index("--speculative-config") + 1])
         expected = json.loads(original_config)
+        expected.pop("num_speculative_tokens_per_batch_size", None)
         expected.update(dflash2_selector="tree", rejection_sample_method="standard")
         self.assertEqual(spec, expected)
 
@@ -166,18 +171,19 @@ class LauncherTests(unittest.TestCase):
         baseline = ('{"method":"dflash","model":"/models/Muse-Glimmer-1.5-30B-NVFP4-assistant",'
                     '"num_speculative_tokens":15,"draft_sample_method":"probabilistic",'
                     '"draft_temperature_scale":1.0,"rejection_sample_method":"block"}')
-        for options in ({}, {"DFLASH_TOKENS_PER_BATCH_SIZE": ""}):
-            with self.subTest(**options):
-                args = self.launch(**options)
-                self.assertEqual(args[args.index(flag) + 1], baseline)
+        args = self.launch(DFLASH_TOKENS_PER_BATCH_SIZE="")
+        self.assertEqual(args[args.index(flag) + 1], baseline)
 
     def test_dflash_batch_schedule_ladder(self):
         flag = "--speculative-config"
         ladder = "[[1,2,15],[3,4,11],[5,8,7]]"
         for batch_size in ("4", "8"):
-            for value in (ladder, "auto", "taper"):
+            for value in (None, ladder, "auto", "taper"):
                 with self.subTest(batch_size=batch_size, value=value):
-                    args = self.launch(MAX_NUM_SEQS=batch_size, DFLASH_TOKENS_PER_BATCH_SIZE=value)
+                    options = {"MAX_NUM_SEQS": batch_size}
+                    if value is not None:
+                        options["DFLASH_TOKENS_PER_BATCH_SIZE"] = value
+                    args = self.launch(**options)
                     spec = json.loads(args[args.index(flag) + 1])
                     self.assertEqual(spec["num_speculative_tokens"], 15)
                     self.assertEqual(spec["num_speculative_tokens_per_batch_size"], json.loads(ladder))

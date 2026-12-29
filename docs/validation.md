@@ -331,9 +331,11 @@ docker run --rm --gpus "device=${GPU:-0}" --network none \
   tests/test_sm120_nvfp4_prefill.py tests/test_dflash2_tree.py
 ```
 
-Set `NVFP4_DECODE_BACKEND=sm120_cute` to opt in on this image. The backend
-reads the existing NVFP4 pages in place for causal, global, uniform BF16
-decode with up to 16 query tokens per request. Tree batches, ragged batches,
-wider queries, and unsupported layouts use XQA. The split and merge kernels
-use the GPU sequence lengths on each CUDA graph replay. The test replays one
-graph through the 1M-token limit and compares against eager and FP32.
+Set `NVFP4_DECODE_BACKEND=xqa` to force FlashInfer XQA instead of the
+default `sm120_cute` backend on this image. `sm120_cute` reads the existing
+NVFP4 pages in place for causal, global, uniform BF16 decode with up to 16
+query tokens per request. Tree batches, ragged batches, wider queries, and
+unsupported layouts fall back to XQA automatically. The split and merge
+kernels use the GPU sequence lengths on each CUDA graph replay. The test
+replays one graph through the 1M-token limit and compares against eager and
+FP32.

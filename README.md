@@ -91,7 +91,7 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 | `DFLASH_TOKENS` | `15` | Draft length (`0` disables speculative decoding) |
 | `GPU_UTIL` | `0.95` | vLLM GPU memory utilization |
 | `NVFP4_NATIVE_PREFILL` | `2` | Two-pass SM120 global prefill. Use `1` for single-pass or `0` for stock FlashInfer FA2. |
-| `NVFP4_DECODE_BACKEND` | `xqa` | Use `sm120_cute` on an SM120 build with the experimental global NVFP4 decode backend. Tree, ragged, and wider decode use XQA. |
+| `NVFP4_DECODE_BACKEND` | `sm120_cute` | SM120 CuTe global NVFP4 decode backend reading `BLNHC` pages in place. Set `xqa` for FlashInfer XQA. Tree, ragged, and wider decode fall back to XQA automatically. |
 | `SM120_FUSIONS` | `1` | Target CUDA fusions. `0` uses stock ops and a separate compile cache. |
 | `PREFILL_YIELD` | `off` | `short` lets other work progress during long prefills |
 | `PREFIX_CACHE_RETENTION_INTERVAL` | `0` | Save SWA checkpoints every N prompt tokens for edits. Use multiples of 64. |
@@ -109,12 +109,14 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 
 See [serve.sh](serve.sh) for `NVFP4_MLP_BACKEND`, `NVFP4_W4A16_BACKEND`, `SPLIT_SWA`, `NVFP4_SPLIT_KV_MIN_TOKENS`, `MIN_FREE_MIB`, and other overrides.
 
-### Optional DFlash-2 batch taper
+### DFlash-2 batch taper
 
-`DFLASH_TOKENS_PER_BATCH_SIZE=auto` (or `taper`) uses 15 drafts at batch
-sizes 1–2, 11 at 3–4, and 7 at 5–8, capped by `DFLASH_TOKENS`. The
-default is empty and uses a fixed draft length. The taper requires host
-Python 3. For single-stream decode near 1M context, use static
+`DFLASH_TOKENS_PER_BATCH_SIZE` defaults to `auto` (alias `taper`), using
+15 drafts at batch sizes 1–2, 11 at 3–4, and 7 at 5–8, capped by
+`DFLASH_TOKENS`. Set `DFLASH_TOKENS_PER_BATCH_SIZE=` (empty) to use a
+fixed draft length. The taper requires host Python 3 and is automatically
+disabled when `DFLASH_TREE=1`, `SUFFIX_CASCADE` is enabled, or
+`DFLASH_TOKENS=0`. For single-stream decode near 1M context, use static
 `DFLASH_TOKENS=7`. See [validation](docs/validation.md#check-the-dflash-2-batch-taper)
 for custom schedules and compatible settings.
 
