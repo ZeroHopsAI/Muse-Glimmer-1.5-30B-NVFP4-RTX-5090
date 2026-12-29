@@ -6,6 +6,7 @@ COPY patch_muse_api.py /tmp/patch_muse_api.py
 COPY patch_muse_tool_parser.patch /tmp/patch_muse_tool_parser.patch
 COPY patch_xqa_splits.py /tmp/patch_xqa_splits.py
 COPY patch_muse_fusions.py /tmp/patch_muse_fusions.py
+COPY patch_dflash2_body_fusions.patch /tmp/patch_dflash2_body_fusions.patch
 COPY muse_scheduler.py /tmp/muse_scheduler.py
 COPY patch_muse_token_cache.py /tmp/patch_muse_token_cache.py
 COPY muse_token_cache.py /tmp/muse_token_cache.py
@@ -31,6 +32,7 @@ RUN set -eux; \
     patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_muse_tool_parser.patch; \
     python3 -I /tmp/patch_xqa_splits.py; \
     python3 -I /tmp/patch_muse_fusions.py; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_dflash2_body_fusions.patch; \
     mv /tmp/muse_glp.py "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/"; \
     python3 -I /tmp/patch_muse_glp.py; \
     nvcc -O3 -std=c++20 -shared -Xcompiler -fPIC \
@@ -64,6 +66,7 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/model_runner.py" \
       "${SITE_PACKAGES}/vllm/v1/engine/input_processor.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/qwen3_dflash.py" \
+      "${SITE_PACKAGES}/vllm/model_executor/models/qwen3_dflash2.py" \
       "${SITE_PACKAGES}/vllm/models/common/ops/draft_context_kv.py" \
       "${SITE_PACKAGES}/vllm/v1/core/single_type_kv_cache_manager.py" \
       "${SITE_PACKAGES}/vllm/v1/core/kv_cache_planning.py" \
