@@ -14,6 +14,7 @@ This recipe builds on work from the following projects and contributors:
 - **Matt Suiche:** optional GLP v3 steering vector [msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP](https://huggingface.co/msuiche/Muse-Glimmer-1.5-30B-NVFP4-msuiche-steered-GLP).
 - **tu95/pico-thor:** fused norm and inline projection ideas from `muse/kernels.cu` and `muse/abliterate.hpp` in [tu95/pico-thor](https://github.com/tu95/pico-thor) (MIT).
 - **NevermindNilas and ApatheticMioz:** `current_date` pinning idea from [NevermindNilas/glimmer-turbo at `b8068df`](https://github.com/NevermindNilas/glimmer-turbo/commit/b8068df) (MIT) and [ApatheticMioz/glimmer-turbo-win](https://github.com/ApatheticMioz/glimmer-turbo-win) (MIT).
+- **jakubjasionka:** RTX 5090 allocator setting `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` inspired by [start_muse_glimmer.sh](https://github.com/jakubjasionka/muse-glimmer-1.5-30b-rtx5090-vllm/blob/HEAD/start_muse_glimmer.sh) (MIT).
 
 ## Missing a credit?
 

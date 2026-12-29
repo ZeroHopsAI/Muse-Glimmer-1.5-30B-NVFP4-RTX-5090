@@ -88,6 +88,20 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(spec["rejection_sample_method"], "block")
         self.assertEqual(spec["draft_sample_method"], "probabilistic")
 
+    def test_pytorch_cuda_alloc_conf_default(self):
+        args = self.launch()
+        self.assertIn(("-e", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"), zip(args, args[1:]))
+
+    def test_pytorch_cuda_alloc_conf_override(self):
+        value = "expandable_segments:False"
+        args = self.launch(PYTORCH_CUDA_ALLOC_CONF=value)
+        self.assertIn(("-e", f"PYTORCH_CUDA_ALLOC_CONF={value}"), zip(args, args[1:]))
+        self.assertNotIn("PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True", args)
+
+    def test_empty_pytorch_cuda_alloc_conf_is_omitted(self):
+        args = self.launch(PYTORCH_CUDA_ALLOC_CONF="")
+        self.assertFalse(any(arg.partition("=")[0] == "PYTORCH_CUDA_ALLOC_CONF" for arg in args))
+
     def test_mlp_backend_only_overrides_w4a4(self):
         args = self.launch(NVFP4_MLP_BACKEND="auto", NVFP4_W4A16_BACKEND="auto")
         self.assertNotIn("--kernel-config", args)
