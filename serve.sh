@@ -31,6 +31,7 @@ SUFFIX_CASCADE_TOKENS="${SUFFIX_CASCADE_TOKENS:-}"
 SUFFIX_HEAD_KEEP="${SUFFIX_HEAD_KEEP:-8192}"
 NVFP4_MLP_BACKEND="${NVFP4_MLP_BACKEND:-auto}"
 NVFP4_W4A16_BACKEND="${NVFP4_W4A16_BACKEND:-auto}"
+NVFP4_ATTN_PREFILL_MODE="${NVFP4_ATTN_PREFILL_MODE:-w4a16}"
 GLP_VECTOR="${GLP_VECTOR:-}"
 GLP_STEERING="${GLP_STEERING:-${GLP_VECTOR:+1}}"
 GLP_STEERING="${GLP_STEERING:-0}"
@@ -94,6 +95,10 @@ if [[ "$SUFFIX_CASCADE" == skip ]]; then
 fi
 [[ "$NVFP4_MLP_BACKEND" =~ ^(auto|flashinfer_cutlass|flashinfer_b12x)$ ]] || die "NVFP4_MLP_BACKEND must be auto, flashinfer_cutlass or flashinfer_b12x"
 [[ "$NVFP4_W4A16_BACKEND" =~ ^(auto|marlin|humming)$ ]] || die "NVFP4_W4A16_BACKEND must be auto, marlin or humming"
+[[ "$NVFP4_ATTN_PREFILL_MODE" =~ ^(w4a16|w4a8_2pass)$ ]] || die "NVFP4_ATTN_PREFILL_MODE must be w4a16 or w4a8_2pass"
+if [[ "$NVFP4_ATTN_PREFILL_MODE" == w4a8_2pass && "$NVFP4_W4A16_BACKEND" == marlin ]]; then
+  die "NVFP4_ATTN_PREFILL_MODE=w4a8_2pass conflicts with NVFP4_W4A16_BACKEND=marlin"
+fi
 [[ "$GLP_STEERING" =~ ^[01]$ ]] || die "GLP_STEERING must be 0 or 1"
 if [[ -n "$GLP_ALPHA" ]]; then
   [[ "$GLP_ALPHA" =~ ^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] || die "GLP_ALPHA must be a finite decimal number"
@@ -304,6 +309,7 @@ exec docker run --rm --name "muse-glimmer-1.5-$PORT-$$" \
   -e VLLM_MUSE_PROMPT_TOKEN_CACHE="$PROMPT_TOKEN_CACHE" \
   -e VLLM_MUSE_NVFP4_SPLIT_KV_MIN_TOKENS="$NVFP4_SPLIT_KV_MIN_TOKENS" \
   -e VLLM_MUSE_NVFP4_NATIVE_PREFILL="$NVFP4_NATIVE_PREFILL" \
+  -e VLLM_MUSE_NVFP4_ATTN_PREFILL_MODE="$NVFP4_ATTN_PREFILL_MODE" \
   -e VLLM_MUSE_SPLIT_SWA="$SPLIT_SWA" \
   -e VLLM_MUSE_SM120_FUSIONS="$SM120_FUSIONS" \
   -e VLLM_MUSE_DFLASH_TWO_STAGE_HEAD="$DFLASH_TWO_STAGE_HEAD" \

@@ -152,3 +152,17 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/suffix/config.py" \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/suffix/speculator.py"; \
     rm /tmp/patch_suffix_cascade.patch
+
+COPY muse_dual_nvfp4_quant.cu muse_nvfp4_attn.py patch_nvfp4_attn_w4a8_prefill.patch /tmp/
+RUN set -eux; \
+    SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_nvfp4_attn_w4a8_prefill.patch; \
+    nvcc -O3 -std=c++20 -shared -Xcompiler -fPIC \
+      -gencode arch=compute_120a,code=sm_120a \
+      /tmp/muse_dual_nvfp4_quant.cu -o /usr/local/lib/libmuse_dual_nvfp4_quant.so; \
+    mv /tmp/muse_nvfp4_attn.py "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/"; \
+    python3 -m py_compile \
+      "${SITE_PACKAGES}/vllm/envs.py" \
+      "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/model.py" \
+      "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/muse_nvfp4_attn.py"; \
+    rm /tmp/muse_dual_nvfp4_quant.cu /tmp/patch_nvfp4_attn_w4a8_prefill.patch
