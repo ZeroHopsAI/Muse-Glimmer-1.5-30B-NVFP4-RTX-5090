@@ -197,6 +197,21 @@ docker run --rm --network none -e NVIDIA_VISIBLE_DEVICES=void \
 The tokenizer mount lets the prompt token cache and reasoning parser tests
 compare against the installed Muse tokenizer. Without it they are skipped.
 
+## Check host KV offload
+
+Use the Issue #26 candidate image with `IMAGE=muse-glimmer-1.5-30b-nvfp4-rtx5090:issue-26`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `KV_OFFLOAD_GIB` | `0` | Maximum host KV capacity in GiB. A positive value enables native CPU offload. |
+| `KV_OFFLOAD_DYNAMIC` | `1` | Allocate anonymous pinned slabs on demand. Set `0` for vLLM's eager shared-memory allocation. |
+| `KV_OFFLOAD_RAM_RESERVE_GB` | `12` | Linux `MemAvailable` reserve in GiB. Elastic offload evicts idle slabs below this reserve. |
+
+Run `tests/test_kv_offload.py` in the candidate image to check compatibility,
+slab growth, pressure eviction, and the 128-token prompt-logprob chunk limit.
+The CUDA round-trip test requires GPU access and
+`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
+
 ## Test vision encoder preparation and CUDA graphs
 
 Run the vision tests in the patched image with GPU access.

@@ -122,3 +122,18 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py" \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/utils.py"; \
     rm /tmp/patch_spec_sampler_xqa_warmup.patch
+
+COPY LICENSE-MIT-kv-offload /usr/local/share/licenses/muse-kv-offload/LICENSE
+COPY patch_kv_offload_and_prompt_logprob.patch /tmp/
+RUN set -eux; \
+    SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_kv_offload_and_prompt_logprob.patch; \
+    python3 -m py_compile \
+      "${SITE_PACKAGES}/vllm/config/kv_transfer.py" \
+      "${SITE_PACKAGES}/vllm/config/vllm.py" \
+      "${SITE_PACKAGES}/vllm/v1/kv_offload/cpu/dynamic_ram.py" \
+      "${SITE_PACKAGES}/vllm/v1/kv_offload/cpu/endpoints/local.py" \
+      "${SITE_PACKAGES}/vllm/v1/kv_offload/cpu/manager.py" \
+      "${SITE_PACKAGES}/vllm/v1/kv_offload/cpu/spec.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/sample/prompt_logprob.py"; \
+    rm /tmp/patch_kv_offload_and_prompt_logprob.patch

@@ -87,6 +87,7 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 | `MAX_NUM_SEQS` | `4` | Concurrent scheduler slots |
 | `MAX_NUM_BATCHED_TOKENS` | `4032` | Scheduler token budget per step |
 | `KV_CACHE_DTYPE` | `nvfp4` | Global KV format (`auto` for BF16) |
+| `KV_OFFLOAD_GIB` | `0` | Enable a host KV tier with this GiB limit in the Issue #26 candidate. See [offload settings](docs/validation.md#check-host-kv-offload). |
 | `DFLASH_TOKENS` | `15` | Draft length (`0` disables speculative decoding) |
 | `GPU_UTIL` | `0.95` | vLLM GPU memory utilization |
 | `NVFP4_NATIVE_PREFILL` | `2` | Two-pass SM120 global prefill. Use `1` for single-pass or `0` for stock FlashInfer FA2. |

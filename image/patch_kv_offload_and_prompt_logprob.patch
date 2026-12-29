@@ -1,0 +1,727 @@
+--- a/vllm/config/kv_transfer.py
++++ b/vllm/config/kv_transfer.py
+@@ -164,6 +164,16 @@
+     def is_kv_consumer(self) -> bool:
+         return any(role in get_args(KVConsumer) for role in self._connector_roles())
+
++    @property
++    def is_disaggregated_kv_consumer(self) -> bool:
++        """Whether this engine receives KV from a separate serving engine."""
++        local_connectors = ("OffloadingConnector", "SimpleCPUOffloadConnector")
++        return any(
++            child.get("kv_connector") not in local_connectors
++            and child.get("kv_role") in get_args(KVConsumer)
++            for child in self._connector_children()
++        )
++
+     def _connector_roles(self) -> list[str | None]:
+         """The kv_role of each connector. MultiConnector does not pass its own
+         kv_role to its connectors, so only theirs count."""
+@@ -193,7 +203,7 @@
+     def _connector_children(self) -> list[dict[str, Any]]:
+         if self.kv_connector == "MultiConnector":
+             return self.kv_connector_extra_config.get("connectors", [])
+-        return [{"kv_connector": self.kv_connector}]
++        return [{"kv_connector": self.kv_connector, "kv_role": self.kv_role}]
+
+     def connector_names(self) -> list[str]:
+         """The `kv_connector` of each configured connector, with a
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1350,6 +1350,13 @@
+             self.kv_transfer_config.kv_connector_extra_config.update(
+                 {"cpu_bytes_to_use": kv_offloading_size * (1 << 30)}
+             )
++            if (
++                config_connector == "OffloadingConnector"
++                and os.environ.get("VLLM_MUSE_KV_OFFLOAD_DYNAMIC") == "1"
++            ):
++                if self.parallel_config.distributed_executor_backend != "uni":
++                    raise ValueError("Elastic KV offloading requires the uni executor")
++                self.kv_transfer_config.kv_connector_extra_config["dynamic_ram"] = True
+         elif kv_offloading_backend == "lmcache":
+             # Default to LMCache multi-process (MP) mode. The actual KV
+             # storage capacity is managed by the standalone LMCache server
+@@ -1540,8 +1547,8 @@
+         # producing RDMA failures like IBV_WC_REM_ACCESS_ERR /
+         # NIXL_ERR_REMOTE_DISCONNECT at the first inter-node KV transfer.
+         # We can't enumerate every in-tree and out-of-tree connector that
+-        # pins memory, so we conservatively reject the combination whenever
+-        # any KV connector is configured.
++        # pins memory, so only connectors that declare in-process access are
++        # exempt from this check.
+         #
+         # CuMem allocator is exempt: CuMemAllocator.use_memory_pool toggles
+         # expandable_segments off around its pool (see #40812), so the KV
+@@ -1553,6 +1560,8 @@
+             return
+         if self.model_config is not None and (self.model_config.enable_cumem_allocator):
+             return
++        if self.kv_transfer_config.kv_cache_access() == KVCacheAccess.IN_PROCESS:
++            return
+
+         raise ValueError(
+             f"KV connector {self.kv_transfer_config.kv_connector} is "
+@@ -3451,7 +3460,9 @@
+         ec_config = self.ec_transfer_config
+         kv_config = self.kv_transfer_config
+         is_ec_consumer = ec_config is not None and ec_config.is_ec_consumer
+-        is_kv_consumer = kv_config is not None and kv_config.is_kv_consumer
++        is_kv_consumer = (
++            kv_config is not None and kv_config.is_disaggregated_kv_consumer
++        )
+         # Derived, so overwrite unconditionally rather than honouring a value
+         # that was set by hand.
+         # A language-model-only KV consumer (text-only P/D) stays text-only
+--- /dev/null
++++ b/vllm/v1/kv_offload/cpu/dynamic_ram.py
+@@ -0,0 +1,190 @@
++# SPDX-License-Identifier: Apache-2.0 AND MIT
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++# SPDX-FileCopyrightText: Copyright (c) 2026 Jakub Jasionka
++"""Anonymous, lazily registered host slabs for the single-worker CPU tier."""
++
++import ctypes
++import errno
++import math
++import mmap
++import threading
++from collections.abc import Callable
++from typing import Protocol
++from weakref import WeakValueDictionary
++
++import torch
++from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
++from vllm.logger import init_logger
++from vllm.utils.math_utils import cdiv
++from vllm.v1.kv_offload.cpu.rows import TensorRows
++from vllm.v1.kv_offload.cpu.shared_offload_region import (
++    _MADV_POPULATE_WRITE,
++    _fallback_populate_write,
++    exclude_from_core_dump,
++)
++
++logger = init_logger(__name__)
++
++SLAB_BYTES = 256 << 20
++DEFAULT_RESERVE_GIB = 12
++POLL_INTERVAL_S = 0.5
++
++# UniProcExecutor initializes the worker before constructing the scheduler.
++worker_pools: WeakValueDictionary[str, "DynamicSlabPool"] = WeakValueDictionary()
++# Preserve the address until process exit if the CUDA driver refuses to unpin it.
++_failed_unmaps: list[mmap.mmap] = []
++
++
++def reserve_bytes(gib: str) -> int:
++    size = float(gib) * (1 << 30)
++    if not math.isfinite(size) or size < 0:
++        raise ValueError("Host RAM reserve must be a finite non-negative GiB value")
++    return int(size)
++
++
++def mem_available_bytes() -> int:
++    try:
++        with open("/proc/meminfo", encoding="ascii") as info:
++            for line in info:
++                if line.startswith("MemAvailable:"):
++                    return int(line.split()[1]) << 10
++    except OSError:
++        logger.warning_once("Unable to read MemAvailable for elastic KV offloading")
++    return 0
++
++
++class Registrar(Protocol):
++    def register_host(self, address: int, length: int) -> bool: ...
++    def unregister_host(self, address: int) -> bool: ...
++
++
++class CudaSlabRegistrar:
++    def __init__(self) -> None:
++        self._cudart = CudaRTLibrary()
++        self._device = torch.cuda.current_device()
++
++    def register_host(self, address: int, length: int) -> bool:
++        with torch.cuda.device(self._device):
++            rc = self._cudart.cudaHostRegister(address, length)
++            if rc:
++                self._cudart.cudaGetLastError()
++                logger.warning("Elastic KV cudaHostRegister failed (code=%d)", rc)
++        return rc == 0
++
++    def unregister_host(self, address: int) -> bool:
++        with torch.cuda.device(self._device):
++            rc = self._cudart.cudaHostUnregister(address)
++            if rc:
++                self._cudart.cudaGetLastError()
++                logger.warning("Elastic KV cudaHostUnregister failed (code=%d)", rc)
++        return rc == 0
++
++
++class DynamicSlabPool:
++    """Reserve stable row addresses and pin physical pages one slab at a time."""
++
++    def __init__(
++        self,
++        num_chunks: int,
++        row_bytes: int,
++        ram_reserve_bytes: int,
++        registrar: Registrar,
++        *,
++        slab_bytes: int = SLAB_BYTES,
++    ) -> None:
++        assert num_chunks > 0 and row_bytes > 0 and row_bytes % mmap.PAGESIZE == 0
++        self.num_chunks = num_chunks
++        self.row_bytes = row_bytes
++        self.ram_reserve_bytes = ram_reserve_bytes
++        self.registrar = registrar
++        self.chunks_per_slab = max(1, slab_bytes // row_bytes)
++        self.num_slabs = cdiv(num_chunks, self.chunks_per_slab)
++        self.active: set[int] = set()
++        self._stop = threading.Event()
++        self._governor: threading.Thread | None = None
++        self.mapping = mmap.mmap(
++            -1, num_chunks * row_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
++        )
++        exclude_from_core_dump(self.mapping)
++        self._base = ctypes.addressof(ctypes.c_char.from_buffer(self.mapping))
++
++    def rows(self, offset: int, size: int) -> TensorRows:
++        assert offset >= 0 and offset + size <= self.row_bytes
++        return TensorRows(self._base + offset, self.row_bytes, size, self.num_chunks)
++
++    def chunk_ids(self, slab: int) -> range:
++        start = slab * self.chunks_per_slab
++        return range(start, min(start + self.chunks_per_slab, self.num_chunks))
++
++    @property
++    def pinned_bytes(self) -> int:
++        return sum(len(self.chunk_ids(slab)) for slab in self.active) * self.row_bytes
++
++    def memory_headroom(self) -> int:
++        return mem_available_bytes() - self.ram_reserve_bytes
++
++    def grow(self) -> int | None:
++        """Pin one slab if it fits above the OS reserve."""
++        if len(self.active) == self.num_slabs:
++            return None
++        slab = next(s for s in range(self.num_slabs) if s not in self.active)
++        chunks = self.chunk_ids(slab)
++        offset, length = chunks.start * self.row_bytes, len(chunks) * self.row_bytes
++        if self.memory_headroom() < length:
++            return None
++        try:
++            try:
++                self.mapping.madvise(_MADV_POPULATE_WRITE, offset, length)
++            except OSError as exc:
++                if exc.errno != errno.EINVAL:
++                    raise
++                _fallback_populate_write(self.mapping, offset, length)
++            if self.registrar.register_host(self._base + offset, length):
++                self.active.add(slab)
++                return slab
++        except (OSError, RuntimeError):
++            logger.warning("Unable to pin elastic KV slab", exc_info=True)
++        self._discard(offset, length)
++        return None
++
++    def _discard(self, offset: int, length: int) -> None:
++        try:
++            self.mapping.madvise(mmap.MADV_DONTNEED, offset, length)
++        except OSError:
++            logger.warning("Unable to discard elastic KV slab pages", exc_info=True)
++
++    def release(self, slab: int) -> bool:
++        """Release an idle slab once its CUDA registration is gone."""
++        chunks = self.chunk_ids(slab)
++        offset = chunks.start * self.row_bytes
++        if not self.registrar.unregister_host(self._base + offset):
++            return False
++        self.active.remove(slab)
++        self._discard(offset, len(chunks) * self.row_bytes)
++        return True
++
++    def start_governor(self, reclaim: Callable[[], None]) -> None:
++        def run() -> None:
++            while not self._stop.wait(POLL_INTERVAL_S):
++                if self.memory_headroom() < 0:
++                    reclaim()
++
++        self._governor = threading.Thread(target=run, name="elastic-kv", daemon=True)
++        self._governor.start()
++
++    def stop_governor(self) -> None:
++        if self._governor is not None:
++            self._stop.set()
++            self._governor.join()
++            self._governor = None
++
++    def close(self) -> None:
++        self.stop_governor()
++        if self.mapping.closed:
++            return
++        for slab in sorted(self.active):
++            self.release(slab)
++        if self.active:
++            _failed_unmaps.append(self.mapping)
++            raise RuntimeError("CUDA retained elastic KV host registrations")
++        self.mapping.close()
+--- a/vllm/v1/kv_offload/cpu/endpoints/local.py
++++ b/vllm/v1/kv_offload/cpu/endpoints/local.py
+@@ -14,6 +14,7 @@
+ from vllm.logger import init_logger
+ from vllm.utils.torch_utils import PIN_MEMORY
+ from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches
++from vllm.v1.kv_offload.cpu.dynamic_ram import DynamicSlabPool
+ from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
+ from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
+ from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+@@ -154,11 +155,13 @@
+         prefault_shard: tuple[int, int] | None = None,
+         pin_pace: float = 2.0,
+         runtime: DeviceRuntime | None = None,
++        dynamic_pool: DynamicSlabPool | None = None,
+     ):
+         """defer_host_setup leaves pre-faulting and pinning mmap_region to
+         start(); prefault_shard is then the share this worker pre-faults first,
+         and pin_pace paces its pinning (see pin_mmap_region)."""
+         self._mmap_region = mmap_region
++        self._dynamic_pool = dynamic_pool
+         self._blocks_per_chunk = blocks_per_chunk
+         self._layer_refs = kv_caches.group_data_refs
+         self._pin_memory = PIN_MEMORY
+@@ -197,10 +200,17 @@
+                 else None
+             )
+             logger.info("Allocating %d CPU tensors...", len(kv_caches.tensors))
++            dynamic_offset = 0
+             for t_idx, kv_cache_tensor in enumerate(kv_caches.tensors):
+                 device_page_size_bytes = kv_cache_tensor.page_size_bytes
+                 cpu_page_size_bytes = device_page_size_bytes * blocks_per_chunk
+
++                if dynamic_pool is not None:
++                    self._cpu_rows.append(
++                        dynamic_pool.rows(dynamic_offset, cpu_page_size_bytes)
++                    )
++                    dynamic_offset += cpu_page_size_bytes
++                    continue
+                 if canonical_bytes_per_block is not None:
+                     assert mmap_region is not None
+                     cpu_tensor = mmap_region.create_next_canonical_view(
+@@ -227,7 +237,7 @@
+                     )
+
+                 self._cpu_tensors.append(cpu_tensor)
+-            self._cpu_rows = [TensorRows.of(t) for t in self._cpu_tensors]
++            self._cpu_rows.extend(TensorRows.of(t) for t in self._cpu_tensors)
+             self._page_sizes = [
+                 r.page_size_bytes for refs in kv_caches.group_data_refs for r in refs
+             ]
+@@ -269,6 +279,8 @@
+         return self._ready.is_set()
+
+     def stop(self) -> None:
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.stop_governor()
+         if self._setup_thread is not None:
+             self._setup_stop.set()
+             self._setup_thread.join()
+@@ -279,6 +291,9 @@
+         # Views must be released before the region they map.
+         self._cpu_rows.clear()
+         self._cpu_tensors.clear()
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.close()
++            self._dynamic_pool = None
+
+     def cleanup(self) -> None:
+         self._release_rows()
+--- a/vllm/v1/kv_offload/cpu/manager.py
++++ b/vllm/v1/kv_offload/cpu/manager.py
+@@ -3,7 +3,9 @@
+ import math
+ from collections import OrderedDict
+ from collections.abc import Collection, Iterable, Mapping, Sequence
++from contextlib import nullcontext
+ from dataclasses import dataclass, field, replace
++from threading import Lock
+ from time import monotonic
+
+ from typing_extensions import override
+@@ -35,6 +37,7 @@
+     CPUOffloadingInfo,
+     CPUOffloadingMetrics,
+ )
++from vllm.v1.kv_offload.cpu.dynamic_ram import DynamicSlabPool
+ from vllm.v1.kv_offload.cpu.hints import (
+     DEFAULT_RETENTION_TTL_S,
+     INVALIDATE_ACTION_TYPE,
+@@ -99,6 +102,7 @@
+         max_tracker_size: int = 64_000,
+         info: CPUOffloadingInfo | None = None,
+         default_retention_ttl_s: float = DEFAULT_RETENTION_TTL_S,
++        dynamic_pool: DynamicSlabPool | None = None,
+     ):
+         self.medium: Medium = Medium.CPU
+         self._num_chunks: int = num_chunks
+@@ -143,12 +147,95 @@
+             OrderedDict() if store_threshold >= 2 else None
+         )
+
++        self._dynamic_pool = dynamic_pool
++        self._dynamic_lock = Lock() if dynamic_pool is not None else None
++        self._dynamic_chunks: dict[int, tuple[OffloadKey, ChunkStatus]] = {}
++        self._reset_pending = False
++        if dynamic_pool is not None:
++            dynamic_pool.start_governor(self._reclaim_slabs)
++
++    @property
++    @override
++    def lock(self) -> Lock | nullcontext:
++        return self._dynamic_lock if self._dynamic_lock is not None else nullcontext()
++
+     # --- chunk pool ---
+
+     def _get_num_free_chunks(self) -> int:
++        if self._dynamic_pool is not None:
++            return len(self._free_list)
+         return len(self._free_list) + self._num_chunks - self._num_allocated_chunks
+
++    def _grow_slabs(self, requested: int) -> None:
++        pool = self._dynamic_pool
++        assert pool is not None
++        new_ids: list[int] = []
++        while len(self._free_list) + len(new_ids) < requested:
++            slab = pool.grow()
++            if slab is None:
++                break
++            ids = pool.chunk_ids(slab)
++            new_ids.extend(ids)
++            self._num_allocated_chunks += len(ids)
++        if new_ids:
++            self._free_list[:0] = reversed(new_ids)
++
++    def _reclaim_slabs(self) -> None:
++        pool, lock = self._dynamic_pool, self._dynamic_lock
++        assert pool is not None and lock is not None
++        # The worker stops the governor before draining DMA during shutdown.
++        # A scheduler step may still hold this lock, so the governor must not wait.
++        if not lock.acquire(blocking=False):
++            return
++        try:
++            if self._reset_pending:
++                return
++            deficit = -pool.memory_headroom()
++            if deficit <= 0 or not pool.active:
++                return
++            self._retention.sweep_expired()
++            candidates: list[
++                tuple[bool, float, int, list[tuple[OffloadKey, ChunkStatus]]]
++            ] = []
++            for slab in pool.active:
++                ids = pool.chunk_ids(slab)
++                if any(i in self._quarantined_chunk_ids for i in ids):
++                    continue
++                chunks = [
++                    self._dynamic_chunks[i] for i in ids if i in self._dynamic_chunks
++                ]
++                if any(chunk.ref_cnt != 0 for _, chunk in chunks):
++                    continue
++                leased = any(chunk.retained for _, chunk in chunks)
++                last_demand = max(
++                    (chunk.last_demand_time for _, chunk in chunks), default=0.0
++                )
++                candidates.append((leased, last_demand, slab, chunks))
++            released: set[int] = set()
++            for _, _, slab, chunks in sorted(candidates):
++                if not pool.release(slab):
++                    continue
++                for key, _ in chunks:
++                    self._policy.remove(key)
++                self._record_evictions(chunks)
++                ids = pool.chunk_ids(slab)
++                released.update(ids)
++                self._num_allocated_chunks -= len(ids)
++                deficit -= len(ids) * pool.row_bytes
++                if deficit <= 0:
++                    break
++            if released:
++                self._free_list = [i for i in self._free_list if i not in released]
++        finally:
++            lock.release()
++
+     def _allocate_chunks(self, keys: list[OffloadKey]) -> list[ChunkStatus]:
++        if self._dynamic_pool is not None:
++            chunks = [ChunkStatus(self._free_list.pop()) for _ in keys]
++            self._dynamic_chunks.update(
++                (chunk.chunk_id, (key, chunk)) for key, chunk in zip(keys, chunks)
++            )
++            return chunks
+         num_fresh = min(len(keys), self._num_chunks - self._num_allocated_chunks)
+         num_reused = len(keys) - num_fresh
+         assert len(self._free_list) >= num_reused
+@@ -165,6 +252,8 @@
+         return chunks
+
+     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
++        if self._dynamic_pool is not None:
++            del self._dynamic_chunks[chunk.chunk_id]
+         self._retention.on_chunk_evicted(key)
+         self._free_list.append(chunk.chunk_id)
+
+@@ -579,6 +668,9 @@
+             # unreachable.
+             protected |= state.seen_keys
+
++        if self._dynamic_pool is not None:
++            self._grow_slabs(len(keys_to_store))
++
+         keys_to_retry: list[OffloadKey] = []
+         if allow_partial:
+             # Protected chunks are not evicted, so they are not room for the offer.
+@@ -634,29 +726,7 @@
+             if evicted is None:
+                 return None
+
+-            # cache-policy removes only idle chunks.
+-            self._num_evictable_cache_chunks -= len(evicted)
+-            assert self._num_evictable_cache_chunks >= 0
+-
+-            now = monotonic()
+-            for key, chunk in evicted:
+-                self._chunk_stats.observe_histogram(
+-                    CPUOffloadingMetrics.CPU_CHUNK_LIFETIME,
+-                    now - chunk.ready_time,
+-                    labelvalues=("eviction",),
+-                )
+-                if chunk.ever_used:
+-                    self._chunk_stats.observe_histogram(
+-                        CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT,
+-                        now - chunk.last_demand_time,
+-                    )
+-                self._chunk_stats.increase_counter(
+-                    CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
+-                    labelvalues=("true" if chunk.ever_used else "false",),
+-                )
+-                self._free_chunk(key, chunk)
+-                to_evict.append(key)
+-        self._add_removed_event(to_evict)
++            to_evict = self._record_evictions(evicted)
+
+         chunks = self._allocate_chunks(keys_to_store)
+         assert len(chunks) == len(keys_to_store), (
+@@ -682,6 +752,33 @@
+             keys_to_retry=keys_to_retry,
+         )
+
++    def _record_evictions(
++        self, evicted: list[tuple[OffloadKey, ChunkStatus]]
++    ) -> list[OffloadKey]:
++        self._num_evictable_cache_chunks -= len(evicted)
++        assert self._num_evictable_cache_chunks >= 0
++        now = monotonic()
++        keys: list[OffloadKey] = []
++        for key, chunk in evicted:
++            self._chunk_stats.observe_histogram(
++                CPUOffloadingMetrics.CPU_CHUNK_LIFETIME,
++                now - chunk.ready_time,
++                labelvalues=("eviction",),
++            )
++            if chunk.ever_used:
++                self._chunk_stats.observe_histogram(
++                    CPUOffloadingMetrics.CPU_CHUNK_IDLE_BEFORE_EVICT,
++                    now - chunk.last_demand_time,
++                )
++            self._chunk_stats.increase_counter(
++                CPUOffloadingMetrics.CPU_CHUNK_EVICTIONS,
++                labelvalues=("true" if chunk.ever_used else "false",),
++            )
++            self._free_chunk(key, chunk)
++            keys.append(key)
++        self._add_removed_event(keys)
++        return keys
++
+     def complete_store(
+         self,
+         keys: Sequence[OffloadKey],
+@@ -834,12 +931,32 @@
+         self._num_write_pending_chunks = 0
+
+         # Quarantined chunks stay allocated: a failed write may still touch them.
++        pool = self._dynamic_pool
++        if pool is None:
++            allocated = reversed(range(self._num_allocated_chunks))
++        else:
++            self._reset_pending = True
++            self._dynamic_chunks.clear()
++            allocated = (
++                chunk_id
++                for slab in sorted(pool.active, reverse=True)
++                for chunk_id in reversed(pool.chunk_ids(slab))
++            )
+         self._free_list = [
+             chunk_id
+-            for chunk_id in reversed(range(self._num_allocated_chunks))
++            for chunk_id in allocated
+             if chunk_id not in self._quarantined_chunk_ids
+         ]
+
++    @override
++    def on_reset_flushed(self) -> None:
++        self._reset_pending = False
++
++    @override
++    def shutdown(self) -> None:
++        if self._dynamic_pool is not None:
++            self._dynamic_pool.stop_governor()
++
+     def quarantine_store(self, keys: Collection[OffloadKey]) -> None:
+         """Fail pending writes without returning their chunks to the pool.
+
+@@ -855,6 +972,8 @@
+             self._retention.on_chunk_evicted(key)
+             self._num_write_pending_chunks -= 1
+             self._quarantined_chunk_ids.add(chunk.chunk_id)
++            if self._dynamic_pool is not None:
++                del self._dynamic_chunks[chunk.chunk_id]
+             held.append(key)
+         if held and self.events is not None:
+             self.events.append(
+--- a/vllm/v1/kv_offload/cpu/spec.py
++++ b/vllm/v1/kv_offload/cpu/spec.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ from collections.abc import Mapping
+ from typing import Any
+
+@@ -8,6 +9,7 @@
+ from vllm import envs
+ from vllm.distributed.device_communicators.shm_broadcast import check_shm_free_space
+ from vllm.logger import init_logger
++from vllm.platforms import current_platform
+ from vllm.utils.math_utils import cdiv, round_up
+ from vllm.v1.kv_offload.base import (
+     CanonicalKVCaches,
+@@ -23,6 +25,13 @@
+ )
+ from vllm.v1.kv_offload.config import OffloadingConfig, get_bool_option
+ from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
++from vllm.v1.kv_offload.cpu.dynamic_ram import (
++    DEFAULT_RESERVE_GIB,
++    CudaSlabRegistrar,
++    DynamicSlabPool,
++    reserve_bytes,
++    worker_pools,
++)
+ from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
+ from vllm.v1.kv_offload.cpu.hints import DEFAULT_RETENTION_TTL_S, MAX_RETENTION_TTL_S
+ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+@@ -76,6 +85,7 @@
+         "cache_policy_module_path",
+         "cpu_bytes_to_use",
+         "default_retention_ttl_s",
++        "dynamic_ram",
+         "eviction_policy",
+         "max_tracker_size",
+         "store_threshold",
+@@ -203,6 +213,15 @@
+     def __init__(self, config: OffloadingConfig):
+         super().__init__(config)
+         self._runtime = get_device_runtime()
++        self.dynamic_ram = get_bool_option(self.extra_config, "dynamic_ram", False)
++        if self.dynamic_ram and (
++            config.parallel.world_size != 1
++            or not current_platform.is_cuda()
++            or get_bool_option(self.extra_config, "async_init", False)
++        ):
++            raise ValueError(
++                "Elastic KV offloading requires one CUDA worker with synchronous setup"
++            )
+
+         # Pre-fault and pin the region in the background; the engine serves
+         # without offloading until every worker is ready.
+@@ -338,8 +357,17 @@
+         self, offloading_parent: OffloadingParent | None
+     ) -> OffloadingManager:
+         if not self._manager:
++            pool = None
++            if self.dynamic_ram and self.num_chunks:
++                pool = worker_pools.get(self.config.engine_id)
++                if pool is None or pool.num_chunks != self.num_chunks:
++                    raise RuntimeError(
++                        "The elastic KV scheduler cannot find its worker pool"
++                    )
+             self._manager = CPUOffloadingManager(
+-                num_chunks=self.num_chunks, **self._cpu_manager_kwargs()
++                num_chunks=self.num_chunks,
++                dynamic_pool=pool,
++                **self._cpu_manager_kwargs(),
+             )
+         return self._manager
+
+@@ -349,7 +377,7 @@
+     def _uses_shared_region(self) -> bool:
+         """Whether the worker CPU buffer is the shared mmap region (vs a private
+         per-rank tensor); replicated-layout dedup is gated on this being True."""
+-        return self._runtime.capabilities.shared_region
++        return self._runtime.capabilities.shared_region and not self.dynamic_ram
+
+     @property
+     def _workers_per_engine(self) -> int:
+@@ -379,10 +407,27 @@
+     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
+         runtime = self._runtime
+         mmap_region: SharedOffloadRegion | None = None
++        pool: DynamicSlabPool | None = None
+         prefault_shard: tuple[int, int] | None = None
+         # num_chunks == 0 would size the region to zero bytes, which cannot be
+         # mmap'd; fall back to the tensor path (empty tensors) as before.
+-        if self._uses_shared_region() and self.num_chunks > 0:
++        if self.dynamic_ram and self.num_chunks:
++            pool = DynamicSlabPool(
++                self.num_chunks,
++                self.kv_bytes_per_chunk,
++                reserve_bytes(
++                    os.environ.get(
++                        "VLLM_MUSE_KV_OFFLOAD_RAM_RESERVE_GB", str(DEFAULT_RESERVE_GIB)
++                    )
++                ),
++                CudaSlabRegistrar(),
++            )
++            logger.info(
++                "Elastic CPU KV cache: %.2f GiB capacity, %.2f GiB RAM reserve",
++                self.num_chunks * self.kv_bytes_per_chunk / (1 << 30),
++                pool.ram_reserve_bytes / (1 << 30),
++            )
++        elif self._uses_shared_region() and self.num_chunks > 0:
+             engine_id = self.config.engine_id
+             row_bytes = self.kv_bytes_per_chunk
+             prefault_shard = self._replicated_prefault_shard
+@@ -425,9 +470,13 @@
+             prefault_shard=prefault_shard,
+             pin_pace=self.async_init_pin_pace,
+             runtime=runtime,
++            dynamic_pool=pool,
+         )
+         try:
+-            return CPUOffloadingWorker(endpoint=endpoint)
++            worker = CPUOffloadingWorker(endpoint=endpoint)
++            if pool is not None:
++                worker_pools[self.config.engine_id] = pool
++            return worker
+         except Exception:
+             endpoint.abort_startup_cleanup()
+             raise
+--- a/vllm/v1/worker/gpu/sample/prompt_logprob.py
++++ b/vllm/v1/worker/gpu/sample/prompt_logprob.py
+@@ -17,7 +17,7 @@
+     compute_topk_scores,
+ )
+
+-CHUNK_SIZE = 1024
++CHUNK_SIZE = 128
+ # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
+ # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
+ TOPK_MAX_ELEMENTS = 64 << 20

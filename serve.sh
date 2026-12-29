@@ -14,6 +14,9 @@ PIN_CHAT_DATE="${PIN_CHAT_DATE:-0}"
 PREFIX_CACHE_RETENTION_INTERVAL="${PREFIX_CACHE_RETENTION_INTERVAL:-0}"
 PROMPT_TOKEN_CACHE="${PROMPT_TOKEN_CACHE:-1}"
 PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF-expandable_segments:True}"
+KV_OFFLOAD_GIB="${KV_OFFLOAD_GIB:-0}"
+KV_OFFLOAD_DYNAMIC="${KV_OFFLOAD_DYNAMIC:-1}"
+KV_OFFLOAD_RAM_RESERVE_GB="${KV_OFFLOAD_RAM_RESERVE_GB:-}"
 NVFP4_SPLIT_KV_MIN_TOKENS="${NVFP4_SPLIT_KV_MIN_TOKENS:-0}"
 NVFP4_NATIVE_PREFILL="${NVFP4_NATIVE_PREFILL:-2}"
 SPLIT_SWA="${SPLIT_SWA:-0}"
@@ -30,6 +33,22 @@ GLP_STEERING="${GLP_STEERING:-0}"
 GLP_ALPHA="${GLP_ALPHA:-}"
 GLP_LAYERS="${GLP_LAYERS:-}"
 die() { echo "[muse-glimmer] $*" >&2; exit 1; }
+
+kv_offload_size_kind() {
+  [[ "$1" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$ ]] || return 1
+  LC_ALL=C awk -v value="$1" 'BEGIN {
+    if (value * 1073741824 > 1.7976931348623157e308) exit 1
+    print (value + 0 > 0 ? "positive" : "zero")
+  }'
+}
+
+KV_OFFLOAD_SIZE_KIND="$(kv_offload_size_kind "$KV_OFFLOAD_GIB")" \
+  || die "KV_OFFLOAD_GIB must be a finite non-negative size in GiB"
+[[ "$KV_OFFLOAD_DYNAMIC" =~ ^[01]$ ]] || die "KV_OFFLOAD_DYNAMIC must be 0 or 1"
+if [[ -n "$KV_OFFLOAD_RAM_RESERVE_GB" ]]; then
+  kv_offload_size_kind "$KV_OFFLOAD_RAM_RESERVE_GB" >/dev/null \
+    || die "KV_OFFLOAD_RAM_RESERVE_GB must be a finite non-negative size in GiB"
+fi
 
 [[ "$GPU" != *,* ]] || die "Serve on exactly one GPU"
 [[ "$SSE_KEEP_ALIVE_INTERVAL" =~ ^[0-9]+$ ]] || die "SSE_KEEP_ALIVE_INTERVAL must be a non-negative integer in seconds"
@@ -190,6 +209,14 @@ DOCKER_VOLUMES=(
   -v "$CACHE_VOLUME:/root/.cache"
 )
 DOCKER_ENV=()
+
+if [[ "$KV_OFFLOAD_SIZE_KIND" == positive ]]; then
+  ARGS+=(--kv-offloading-backend native --kv-offloading-size "$KV_OFFLOAD_GIB")
+  DOCKER_ENV+=(-e VLLM_MUSE_KV_OFFLOAD_DYNAMIC="$KV_OFFLOAD_DYNAMIC")
+  if [[ -n "$KV_OFFLOAD_RAM_RESERVE_GB" ]]; then
+    DOCKER_ENV+=(-e VLLM_MUSE_KV_OFFLOAD_RAM_RESERVE_GB="$KV_OFFLOAD_RAM_RESERVE_GB")
+  fi
+fi
 
 if [[ -n "$PYTORCH_CUDA_ALLOC_CONF" ]]; then
   DOCKER_ENV+=(-e PYTORCH_CUDA_ALLOC_CONF="$PYTORCH_CUDA_ALLOC_CONF")

@@ -107,6 +107,34 @@ class LauncherTests(unittest.TestCase):
         self.launch(fail="DFLASH_TREE requires DFLASH_REJECTION_METHOD=standard",
                     DFLASH_TREE="1", DFLASH_REJECTION_METHOD="block")
 
+    def test_kv_offload_disabled(self):
+        for options in ({}, {"KV_OFFLOAD_GIB": "0"}, {
+            "KV_OFFLOAD_GIB": "0.0", "KV_OFFLOAD_DYNAMIC": "0",
+            "KV_OFFLOAD_RAM_RESERVE_GB": "8",
+        }):
+            args = self.launch(**options)
+            self.assertFalse(any(arg.startswith("--kv-offloading-") for arg in args))
+            self.assertFalse(any(arg.startswith("VLLM_MUSE_KV_OFFLOAD_") for arg in args))
+
+    def test_kv_offload_options(self):
+        args = self.launch(KV_OFFLOAD_GIB="16")
+        for flag, value in (("--kv-offloading-backend", "native"), ("--kv-offloading-size", "16")):
+            self.assertEqual(args[args.index(flag) + 1], value)
+        self.assertIn(("-e", "VLLM_MUSE_KV_OFFLOAD_DYNAMIC=1"), zip(args, args[1:]))
+        self.assertFalse(any(arg.startswith("VLLM_MUSE_KV_OFFLOAD_RAM_RESERVE_GB=") for arg in args))
+
+        args = self.launch(KV_OFFLOAD_GIB="8.5", KV_OFFLOAD_DYNAMIC="0", KV_OFFLOAD_RAM_RESERVE_GB="8")
+        self.assertEqual(args[args.index("--kv-offloading-size") + 1], "8.5")
+        self.assertIn(("-e", "VLLM_MUSE_KV_OFFLOAD_DYNAMIC=0"), zip(args, args[1:]))
+        self.assertIn(("-e", "VLLM_MUSE_KV_OFFLOAD_RAM_RESERVE_GB=8"), zip(args, args[1:]))
+
+    def test_kv_offload_rejects_invalid_values(self):
+        for name in ("KV_OFFLOAD_GIB", "KV_OFFLOAD_RAM_RESERVE_GB"):
+            for value in ("-1", "nan", "inf", "1e309", "1.2.3", "8GiB"):
+                with self.subTest(name=name, value=value):
+                    self.launch(fail=f"{name} must be a finite non-negative size", **{name: value})
+        self.launch(fail="KV_OFFLOAD_DYNAMIC must be 0 or 1", KV_OFFLOAD_DYNAMIC="yes")
+
     def test_dflash_two_stage_head(self):
         flag = "VLLM_MUSE_DFLASH_TWO_STAGE_HEAD"
         for options, value in (({}, "1"), ({"DFLASH_TWO_STAGE_HEAD": "0"}, "0")):
