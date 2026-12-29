@@ -295,12 +295,12 @@ class GLPSteeringTests(unittest.TestCase):
         self.assertTrue(torch.equal(out[3], h[3]))
 
     def test_image_patch_present_when_running_in_vllm_container(self):
-        try:
-            import vllm.model_executor.models.muse_glimmer as mg
-            import vllm.v1.engine.input_processor as ip
-            import vllm.v1.worker.gpu.model_runner as mr
-        except ImportError:
+        if importlib.util.find_spec("vllm") is None:
             self.skipTest("vLLM is not installed in host Python")
+        from vllm.models.muse_glimmer.common import model as mg
+        import vllm.v1.engine.input_processor as ip
+        import vllm.v1.worker.gpu.model_runner as mr
+
         marker = "# [muse-glp] optional post-layer residual projection"
         for mod in (mg, mr, ip):
             src = Path(mod.__file__).read_text()

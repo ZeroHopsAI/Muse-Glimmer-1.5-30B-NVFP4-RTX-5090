@@ -1,115 +1,118 @@
-"""Wire SM120 bit-faithful target fusions into vllm/model_executor/models/muse_glimmer.py.
+"""Use recipe CUDA kernels at the upstream Muse Glimmer fusion boundaries.
 
-Runs after patch_muse_fusions.py and patch_muse_glp.py:
-1. Fused weightless QK-norm + NeoX RoPE + BF16 paged KV cache insert for SWA
-   layers (BLNHC layout, skipping reshape_and_cache_flash) and fused weightless
-   QK-norm for Global NoPE layers.
-2. Fused sandwich GemmaRMSNorm + residual add (+ fused NVFP4 activation
-   quantization into 128x4 swizzled scales before W4A4 gate_up_proj), cleanly
-   falling back when GLP steering is active or shapes/dtypes do not match.
+Preserve weightless QK-norm + RoPE + BF16 KV insert and the 6656-wide sandwich
+norm + NVFP4 gate/up activation quantizer. The upstream MLP still handles
+SiLU + NVFP4 quantization at down_proj in eager and breakable CUDA graphs.
 """
 
 from pathlib import Path
+from textwrap import indent
 
 import vllm
 
-MARKER = "# [muse-sm120-fusions]"
+path = Path(vllm.__file__).resolve().parent / "models/muse_glimmer/common/model.py"
+source = path.read_text()
 
-root = Path(vllm.__file__).resolve().parent
-mg_path = root / "model_executor/models/muse_glimmer.py"
-mg = mg_path.read_text()
 
-if MARKER not in mg:
-    old_imports = "from vllm.utils.torch_utils import async_tensor_h2d"
-    new_imports = f"""{MARKER}
-import os
+def replace_once(old: str, new: str) -> None:
+    global source
+    count = source.count(old)
+    assert count == 1, f"Expected 1 anchor in {path}, found {count}: {old[:80]!r}"
+    source = source.replace(old, new, 1)
 
-from vllm.model_executor.layers.fusion.quant_activation import (
+
+marker = "# [muse-sm120-fusions]"
+if marker not in source:
+    replace_once("import math\n", "import math\nimport os\n")
+    replace_once(
+        "from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm",
+        """from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
-from vllm.model_executor.models import muse_sm120_fusions as _muse_sm120_fusions
-from vllm.utils.torch_utils import _encode_layer_name, async_tensor_h2d"""
-    assert mg.count(old_imports) == 1, f"anchor old_imports count={mg.count(old_imports)}"
-    mg = mg.replace(old_imports, new_imports, 1)
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm""",
+    )
+    replace_once(
+        "from vllm.model_executor.layers.quantization import QuantizationConfig",
+        """from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic""",
+    )
+    replace_once(
+        "from vllm.models.muse_glimmer.common.kernels import (",
+        f"""{marker}
+from vllm.models.muse_glimmer.common import muse_sm120_fusions as _muse_sm120_fusions
+from vllm.models.muse_glimmer.common.kernels import (""",
+    )
+    replace_once(
+        "from vllm.utils.torch_utils import async_tensor_h2d",
+        "from vllm.utils.torch_utils import _encode_layer_name, async_tensor_h2d",
+    )
 
-    old_attn_end = """            per_layer_sliding_window=sliding_window,
-            prefix=f"{prefix}.attn",
-        )"""
-    new_attn_end = """            per_layer_sliding_window=sliding_window,
-            prefix=f"{prefix}.attn",
-        )
-        self._qk_eps = float(config.rms_norm_eps)
-        self._sm120_fusions_ok = (
+    replace_once(
+        "        is_sliding = config.layer_types[self.layer_idx]",
+        """        self._use_sm120_qk = (
             _muse_sm120_fusions.sm120_fusions_available()
             and self.head_dim == 128
             and self.o_proj.params_dtype == torch.bfloat16
         )
+        if self._use_sm120_qk:
+            # The recipe CUDA QK kernels leave query scaling to attention.
+            self.scaling *= self.scale_query_by
+            self.scale_query_by = 1.0
+
+        is_sliding = config.layer_types[self.layer_idx]""",
+    )
+    attn_end = """            per_layer_sliding_window=sliding_window,
+            prefix=f"{prefix}.attn",
+        )"""
+    replace_once(
+        attn_end,
+        attn_end + """
         self._fuse_swa_qknorm_rope_kv = (
-            self._sm120_fusions_ok
+            self._use_sm120_qk
+            and is_sliding
+            and self.use_fused_qk
             and os.environ.get("VLLM_KV_CACHE_LAYOUT", "") == "BLNHC"
             and self.rotary_emb is not None
-            and getattr(self.rotary_emb, "is_neox_style", False)
+            and self.rotary_emb.is_neox_style
             and self.rotary_emb.cos_sin_cache.dtype == torch.bfloat16
+            and self.rotary_emb.cos_sin_cache.is_contiguous()
             and self.attn.attn_backend.get_name() == "FLASH_ATTN"
             and self.attn.kv_cache_dtype in ("auto", "bfloat16")
             and self.attn.impl.dcp_world_size == 1
             and self.attn.kv_sharing_target_layer_name is None
-        )
-        self._fuse_nope_qknorm = self._sm120_fusions_ok and self.rotary_emb is None"""
-    assert mg.count(old_attn_end) == 1, f"anchor old_attn_end count={mg.count(old_attn_end)}"
-    mg = mg.replace(old_attn_end, new_attn_end, 1)
+        )""",
+    )
+    replace_once(
+        """        qkv, _ = self.qkv_proj(hidden_states)
+        gate = None""",
+        """        packed_qkv, _ = self.qkv_proj(hidden_states)
+        qkv = packed_qkv
+        gate = None""",
+    )
+    replace_once(
+        """        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
+        x, _ = self.down_proj(x)""",
+        """        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
+        del gate_up
+        x, _ = self.down_proj(x)""",
+    )
+    old_qk = """        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
-    old_attn_fwd = """        qkvg, _ = self.qkv_gate_proj(hidden_states)
-        q, k, v, gate = qkvg.split(
-            [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
-        )
-
-        # QK-norm over head_dim, fp32, applied BEFORE RoPE (scale_query_by folded into attn.scale).
-        q = q.reshape(-1, self.head_dim)
-        q = self.qk_norm(q).reshape(-1, self.q_size)
-        k = k.reshape(-1, self.head_dim)
-        k = self.qk_norm(k).reshape(-1, self.kv_size)
-        q = q.to(v.dtype)
-        k = k.to(v.dtype)
-
-        if self.rotary_emb is not None:
-            q, k = self.rotary_emb(positions, q, k)
-
-        attn_output = self.attn(q, k, v)"""
-
-    new_attn_fwd = """        qkvg, _ = self.qkv_gate_proj(hidden_states)
-        gate = qkvg[:, self.q_size + 2 * self.kv_size :]
-        if self._fuse_swa_qknorm_rope_kv:
-            assert self.rotary_emb is not None
-            q = torch.ops.vllm.muse_qknorm_rope_kv_insert(
-                qkvg,
+        if self.use_fused_qk and qkv.dtype == torch.bfloat16 and positions.ndim == 1:
+            q, k = fused_weightless_qk_norm_rope(
+                qkv,
                 positions,
-                self.rotary_emb.cos_sin_cache,
-                self._qk_eps,
+                self.rotary_emb.cos_sin_cache if self.rotary_emb is not None else None,
                 self.num_heads,
                 self.num_kv_heads,
-                _encode_layer_name(self.attn.layer_name),
+                self.qk_norm.variance_epsilon,
+                self.scale_query_by,
             )
-            attn_output = self.attn(q, None, None)
-        elif self._fuse_nope_qknorm:
-            q, k = torch.ops.vllm.muse_qknorm_nope(
-                qkvg,
-                self._qk_eps,
-                self.num_heads,
-                self.num_kv_heads,
-            )
-            v = qkvg[:, self.q_size + self.kv_size : self.q_size + 2 * self.kv_size]
-            attn_output = self.attn(q, k, v)
         else:
-            q, k, v, gate = qkvg.split(
-                [self.q_size, self.kv_size, self.kv_size, self.q_size], dim=-1
-            )
-
-            # QK-norm over head_dim, fp32, applied BEFORE RoPE (scale_query_by folded into attn.scale).
+            # QK-norm over head_dim, fp32, applied BEFORE RoPE; then pre-scale q.
             q = q.reshape(-1, self.head_dim)
-            q = self.qk_norm(q).reshape(-1, self.q_size)
+            q = self.qk_norm(q).reshape(-1, self.q_size) * self.scale_query_by
             k = k.reshape(-1, self.head_dim)
             k = self.qk_norm(k).reshape(-1, self.kv_size)
             q = q.to(v.dtype)
@@ -118,143 +121,101 @@ from vllm.utils.torch_utils import _encode_layer_name, async_tensor_h2d"""
             if self.rotary_emb is not None:
                 q, k = self.rotary_emb(positions, q, k)
 
-            attn_output = self.attn(q, k, v)"""
-    assert mg.count(old_attn_fwd) == 1, f"anchor old_attn_fwd count={mg.count(old_attn_fwd)}"
-    mg = mg.replace(old_attn_fwd, new_attn_fwd, 1)
+        attn_output = self.attn(q, k, v)"""
+    replace_once(
+        old_qk,
+        """        if (
+            self._fuse_swa_qknorm_rope_kv
+            and qkv.dtype == torch.bfloat16
+            and positions.ndim == 1
+        ):
+            q = torch.ops.vllm.muse_qknorm_rope_kv_insert(
+                packed_qkv,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                self.qk_norm.variance_epsilon,
+                self.num_heads,
+                self.num_kv_heads,
+                _encode_layer_name(self.attn.layer_name),
+            )
+            attn_output = self.attn(q, None, None)
+            del q
+        elif (
+            self._use_sm120_qk and self.rotary_emb is None and qkv.dtype == torch.bfloat16
+        ):
+            q, k = torch.ops.vllm.muse_qknorm_nope(
+                packed_qkv,
+                self.qk_norm.variance_epsilon,
+                self.num_heads,
+                self.num_kv_heads,
+            )
+            v = qkv[:, self.q_size + self.kv_size :]
+            attn_output = self.attn(q, k, v)
+            del q, k, v
+        else:
+""" + indent(old_qk + "\n        del q, k, v", "    "),
+    )
 
-    old_decoder_end = """        hidden_states = self.post_feedforward_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
-        return hidden_states, residual"""
+    replace_once(
+        """            attn_output = apply_packed_gate(attn_output, gate)
 
-    new_decoder_end = """        hidden_states = self.post_feedforward_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
-        return hidden_states, residual
+        output, _ = self.o_proj(attn_output)""",
+        """            attn_output = apply_packed_gate(attn_output, gate)
 
-    def forward_fused_body(
-        self,
-        positions: torch.Tensor,
-        normed_hidden_states: torch.Tensor,
-        residual: torch.Tensor,
-        next_input_layernorm: GemmaRMSNorm | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        attn_out = self.self_attn(
-            positions=positions, hidden_states=normed_hidden_states
+        del packed_qkv, qkv, gate
+        output, _ = self.o_proj(attn_output)""",
+    )
+    replace_once(
+        "        x = self.self_attn(positions=positions, hidden_states=normalized_input)",
+        """        x = self.self_attn(positions=positions, hidden_states=normalized_input)
+        del normalized_input""",
+    )
+
+    replace_once(
+        "        # Sandwich norms with baked +1 offset.",
+        """        self._use_sm120_sandwich = (
+            config.hidden_size == 6656 and _muse_sm120_fusions.sm120_fusions_available()
+        )
+        # Sandwich norms with baked +1 offset.""",
+    )
+    replace_once(
+        """        if fuse:
+            x, residual = fused_sandwich_norm(""",
+        """        use_sm120 = (
+            self._use_sm120_sandwich
+            and x.dtype == residual.dtype == torch.bfloat16
+            and post.weight.dtype == pre.weight.dtype == torch.bfloat16
+        )
+        sandwich = (
+            torch.ops.vllm.muse_sandwich_gemma_rmsnorm if use_sm120 else fused_sandwich_norm
         )
         gate_up = self.mlp.gate_up_proj
         in_scale_inv = getattr(gate_up, "input_global_scale_inv", None)
         if (
-            get_input_quant_key(gate_up) == kNvfp4Dynamic
+            fuse
+            and use_sm120
+            and get_input_quant_key(gate_up) == kNvfp4Dynamic
             and in_scale_inv is not None
             and gate_up.input_size_per_partition == 6656
         ):
-            fp4_data, sf_out, residual = torch.ops.vllm.muse_sandwich_gemma_rmsnorm_fp4(
-                attn_out,
+            fp4, scales, residual = torch.ops.vllm.muse_sandwich_gemma_rmsnorm_fp4(
+                x,
                 residual,
-                self.post_attention_layernorm.weight,
-                self.pre_feedforward_layernorm.weight,
+                post.weight,
+                pre.weight,
                 in_scale_inv,
-                float(self.post_attention_layernorm.variance_epsilon),
-                float(self.pre_feedforward_layernorm.variance_epsilon),
+                post.variance_epsilon,
+                pre.variance_epsilon,
             )
-            mlp_in: torch.Tensor | QuantizedActivation = QuantizedActivation(
-                fp4_data, sf_out, attn_out.dtype, attn_out.shape, kNvfp4Dynamic
-            )
-        else:
-            mlp_in, residual = torch.ops.vllm.muse_sandwich_gemma_rmsnorm(
-                attn_out,
-                residual,
-                self.post_attention_layernorm.weight,
-                self.pre_feedforward_layernorm.weight,
-                float(self.post_attention_layernorm.variance_epsilon),
-                float(self.pre_feedforward_layernorm.variance_epsilon),
-            )
-        mlp_out = self.mlp(mlp_in)
-        if next_input_layernorm is not None:
-            next_normed, residual = torch.ops.vllm.muse_sandwich_gemma_rmsnorm(
-                mlp_out,
-                residual,
-                self.post_feedforward_layernorm.weight,
-                next_input_layernorm.weight,
-                float(self.post_feedforward_layernorm.variance_epsilon),
-                float(next_input_layernorm.variance_epsilon),
-            )
-            return residual, next_normed
-        mlp_out = self.post_feedforward_layernorm(mlp_out)
-        residual = residual + mlp_out
-        return residual, residual"""
-    assert mg.count(old_decoder_end) == 1, f"anchor old_decoder_end count={mg.count(old_decoder_end)}"
-    mg = mg.replace(old_decoder_end, new_decoder_end, 1)
+            x = QuantizedActivation(fp4, scales, x.dtype, x.shape, kNvfp4Dynamic)
+            del fp4, scales
+        elif fuse:
+            x, residual = sandwich(""",
+    )
+    replace_once(
+        "            normalized, hidden_states = fused_sandwich_norm(",
+        "            normalized, hidden_states = sandwich(",
+    )
 
-    old_model_loop = """        _glp_alpha = (
-            self._glp_token_alpha[: hidden_states.shape[0]].unsqueeze(-1)
-            if self._glp_active
-            else None
-        )
-        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
-        ):
-            hidden_states, residual = layer(positions, hidden_states, residual)
-            if self._glp_active:
-                _glp_dirs = self._glp_steer[layer_idx]
-                _glp_h = hidden_states.float()
-                _glp_coeff = torch.matmul(_glp_h, _glp_dirs.transpose(0, 1))
-                _glp_proj = torch.matmul(
-                    (_glp_coeff * self._glp_dir_scales) * _glp_alpha, _glp_dirs
-                )
-                hidden_states = (_glp_h - _glp_proj).to(hidden_states.dtype)
-            self._maybe_add_hidden_state(
-                aux_hidden_states, layer_idx + 1, hidden_states, None
-            )"""
-
-    new_model_loop = """        _glp_alpha = (
-            self._glp_token_alpha[: hidden_states.shape[0]].unsqueeze(-1)
-            if self._glp_active
-            else None
-        )
-        use_fused_sandwich = (
-            not self._glp_active
-            and _muse_sm120_fusions.sm120_fusions_available()
-            and self.config.hidden_size == 6656
-            and self.end_layer > self.start_layer
-            and hidden_states.dtype == torch.bfloat16
-        )
-        if use_fused_sandwich:
-            residual = hidden_states
-            normed = self.layers[self.start_layer].input_layernorm(hidden_states)
-            for layer_idx in range(self.start_layer, self.end_layer):
-                layer = self.layers[layer_idx]
-                next_ln = (
-                    self.layers[layer_idx + 1].input_layernorm
-                    if layer_idx + 1 < self.end_layer
-                    else None
-                )
-                hidden_states, normed = layer.forward_fused_body(
-                    positions, normed, residual, next_ln
-                )
-                residual = hidden_states
-                self._maybe_add_hidden_state(
-                    aux_hidden_states, layer_idx + 1, hidden_states, None
-                )
-        else:
-            for layer_idx, layer in enumerate(
-                islice(self.layers, self.start_layer, self.end_layer),
-                start=self.start_layer,
-            ):
-                hidden_states, residual = layer(positions, hidden_states, residual)
-                if self._glp_active:
-                    _glp_dirs = self._glp_steer[layer_idx]
-                    _glp_h = hidden_states.float()
-                    _glp_coeff = torch.matmul(_glp_h, _glp_dirs.transpose(0, 1))
-                    _glp_proj = torch.matmul(
-                        (_glp_coeff * self._glp_dir_scales) * _glp_alpha, _glp_dirs
-                    )
-                    hidden_states = (_glp_h - _glp_proj).to(hidden_states.dtype)
-                self._maybe_add_hidden_state(
-                    aux_hidden_states, layer_idx + 1, hidden_states, None
-                )"""
-    assert mg.count(old_model_loop) == 1, f"anchor old_model_loop count={mg.count(old_model_loop)}"
-    mg = mg.replace(old_model_loop, new_model_loop, 1)
-
-    mg_path.write_text(mg)
-    print(f"Patched {mg_path} with SM120 fusions")
+    path.write_text(source)
+    print(f"Patched {path} with SM120 fusions")

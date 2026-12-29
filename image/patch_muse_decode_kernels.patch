@@ -1,0 +1,182 @@
+--- a/vllm/models/muse_glimmer/common/kernels.py
++++ b/vllm/models/muse_glimmer/common/kernels.py
+@@ -2,62 +2,50 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Kernels for the Muse Glimmer text decoder."""
+
+-from functools import cache
+-
+ import torch
+
+ from vllm.platforms import current_platform
+-from vllm.triton_utils import HAS_TRITON, tl, triton
++from vllm.triton_utils import HAS_TRITON, tl, tldevice, triton
+
+
+ @triton.jit
+ def _apply_gate_kernel(
+     X,
+     Gate,
+-    Out,
+     stride,
+     width: tl.constexpr,
+     BLOCK: tl.constexpr,
+-    launch_pdl: tl.constexpr,
+ ):
+     row = tl.program_id(0).to(tl.int64)
+     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+     mask = col < width
+-    if launch_pdl:
+-        tl.extra.cuda.gdc_wait()
+-    gate = tl.load(Gate + row * stride + col, mask, other=0)
++    gate = tl.load(Gate + row * stride + col, mask, other=0).to(tl.float32)
+     idx = row * width + col
+-    value = tl.load(X + idx, mask, other=0)
+-    # Match the rounding of torch.sigmoid on the packed gate.
+-    weight = tl.sigmoid(gate.to(tl.float32)).to(tl.bfloat16)
+-    if launch_pdl:
+-        tl.extra.cuda.gdc_launch_dependents()
+-    tl.store(Out + idx, value * weight, mask)
++    value = tl.load(X + idx, mask, other=0).to(tl.float32)
++    # torch.sigmoid rounds to BF16 before the multiply.
++    weight = tl.div_rn(1.0, 1.0 + tldevice.exp(-gate)).to(tl.bfloat16)
++    tl.store(X + idx, value * weight.to(tl.float32), mask)
+
+
+ def apply_packed_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+-    """Read the strided gate directly from the packed QKVG projection."""
++    """Apply the strided, packed sigmoid gate to the attention output in place."""
+     if (
+-        not x.is_contiguous()
++        not HAS_TRITON
++        or not x.is_cuda
++        or x.ndim != 2
++        or not x.is_contiguous()
+         or gate.stride(-1) != 1
+         or x.dtype != torch.bfloat16
+         or gate.dtype != x.dtype
+     ):
+-        return torch.sigmoid(gate) * x
++        return x.mul_(torch.sigmoid(gate))
+     n, width = x.shape
+-    out = torch.empty_like(x)
+-    if n:
++    if n and width:
+         block = 1024
+         _apply_gate_kernel[(n, triton.cdiv(width, block))](
+-            x,
+-            gate,
+-            out,
+-            gate.stride(0),
+-            width,
+-            block,
+-            launch_pdl=current_platform.is_arch_support_pdl(),
++            x, gate, gate.stride(0), width, block
+         )
+-    return out
++    return x
+
+
+ @triton.jit(do_not_specialize=["num_tokens"])
+@@ -144,59 +132,52 @@
+         eps,
+         q_scale,
+         block,
+-        launch_pdl=current_platform.is_arch_support_pdl(),
++        launch_pdl=(
++            not current_platform.is_device_capability_family(120)
++            and current_platform.is_arch_support_pdl()
++        ),
+     )
+     return q, k
+
+
+-@cache
+-def _bf16_soft_cap_table(
+-    device: torch.device, scale: float, cap: float
+-) -> torch.Tensor:
+-    # The 128 KiB table preserves all four BF16 rounding steps, including tanh.
+-    bits = torch.arange(1 << 16, device=device, dtype=torch.int32)
+-    values = bits.to(torch.int16).view(torch.bfloat16)
+-    return cap * torch.tanh((values * scale) / cap)
+-
+-
+-@triton.jit(do_not_specialize=["n"])
+-def _soft_cap_kernel(x, table, out, n, BLOCK: tl.constexpr, launch_pdl: tl.constexpr):
+-    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+-    if launch_pdl:
+-        tl.extra.cuda.gdc_wait()
+-    values = tl.load(x + offsets, offsets < n, other=0)
+-    index = values.to(tl.uint16, bitcast=True).to(tl.int32)
+-    if launch_pdl:
+-        tl.extra.cuda.gdc_launch_dependents()
+-    tl.store(out + offsets, tl.load(table + index), offsets < n)
++@triton.jit
++def _mg_scale_softcap_kernel(
++    X,
++    WIDTH: tl.constexpr,
++    STRIDE: tl.constexpr,
++    SCALE_OVER_CAP: tl.constexpr,
++    CAP: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    row = tl.program_id(0).to(tl.int64)
++    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    mask = col < WIDTH
++    x = tl.load(X + row * STRIDE + col, mask, 0.0).to(tl.float32)
++    y = tldevice.tanh(x * SCALE_OVER_CAP) * CAP
++    tl.store(X + row * STRIDE + col, y, mask)
+
+
+ def scale_and_soft_cap(
+     logits: torch.Tensor, scale: float, cap: float | None
+ ) -> torch.Tensor:
+-    """Apply the model's output scale before soft-capping the logits."""
++    """Scale and soft-cap the logits in place, with one final BF16 rounding."""
+     if cap is None:
+-        return logits * scale
++        return logits.mul_(scale)
+     if (
+         HAS_TRITON
+         and logits.is_cuda
+-        and logits.dtype == torch.bfloat16
+-        and logits.is_contiguous()
+-        and logits.numel() > 0
++        and logits.ndim == 2
++        and logits.stride(1) == 1
++        and logits.numel()
+     ):
+-        table = _bf16_soft_cap_table(logits.device, scale, cap)
+-        out = torch.empty_like(logits)
+-        block = 2048
+-        _soft_cap_kernel[(triton.cdiv(logits.numel(), block),)](
+-            logits,
+-            table,
+-            out,
+-            logits.numel(),
+-            block,
+-            launch_pdl=current_platform.is_arch_support_pdl(),
++        block = 1024
++        _mg_scale_softcap_kernel[(logits.shape[0], triton.cdiv(logits.shape[1], block))](
++            logits, logits.shape[1], logits.stride(0), scale / cap, cap, block
+         )
+-        return out
+-    return cap * torch.tanh((logits * scale) / cap)
++        return logits
++    work = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
++    work.mul_(scale / cap).tanh_().mul_(cap)
++    return logits.copy_(work) if work is not logits else logits
+
+
+ @triton.jit
+@@ -265,6 +246,9 @@
+             post_eps,
+             pre_eps,
+             num_warps=4,
+-            launch_pdl=current_platform.is_arch_support_pdl(),
++            launch_pdl=(
++                not current_platform.is_device_capability_family(120)
++                and current_platform.is_arch_support_pdl()
++            ),
+         )
+     return y, out

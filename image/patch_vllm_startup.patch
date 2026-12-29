@@ -1,0 +1,170 @@
+diff --git a/vllm/utils/flashinfer.py b/vllm/utils/flashinfer.py
+index 7252dbdb1ff6..273e651a9749 100644
+--- a/vllm/utils/flashinfer.py
++++ b/vllm/utils/flashinfer.py
+@@ -906,25 +906,29 @@ def supports_trtllm_attention(is_prefill: bool = False) -> bool:
+     """Return whether TRTLLM attention is available on the current platform
+     for the given attention phase.
+
+-    SM90 (Hopper) and SM12x support the XQA decode kernel but not TRTLLM
+-    prefill. SM100+ supports TRTLLM for both phases. All others are unsupported.
++    SM90 (Hopper) and SM12x support FlashInfer's locally JIT-compiled XQA
++    decode kernel (no NVIDIA artifactory cubin download required) but not
++    TRTLLM prefill. SM10x supports TRTLLM-Gen cubin kernels for both phases
++    and requires precompiled cubins or NVIDIA artifactory access. All others
++    are unsupported.
+     """
+     # Batch-invariant mode disables TRTLLM attention
+     if envs.VLLM_BATCH_INVARIANT:
+         return False
+
+-    # Requires NVIDIA artifactory to be accessible to download cubins
+-    if not has_nvidia_artifactory():
+-        return False
++    # SM10x has both prefill and decode TRTLLM-Gen kernels, which require
++    # precompiled cubins or NVIDIA artifactory access to download them.
++    if current_platform.is_device_capability_family(100):
++        return has_nvidia_artifactory()
+
+-    # SM90 and SM12x have XQA decode only.
++    # SM90 and SM12x use FlashInfer's locally JIT-compiled XQA decode kernel,
++    # which does not download cubins from NVIDIA artifactory.
+     if current_platform.is_device_capability(
+         90
+     ) or current_platform.is_device_capability_family(120):
+         return not is_prefill
+
+-    # SM100/SM103 has both prefill and decode TRTLLM kernels.
+-    return current_platform.is_device_capability_family(100)
++    return False
+
+
+ def force_use_trtllm_attention() -> bool | None:
+diff --git a/vllm/v1/worker/gpu/warmup.py b/vllm/v1/worker/gpu/warmup.py
+index 280bed5f570e..a6d5952943f8 100644
+--- a/vllm/v1/worker/gpu/warmup.py
++++ b/vllm/v1/worker/gpu/warmup.py
+@@ -288,6 +288,15 @@ def run_mixed_prefill_decode_warmup(
+     num_spec_steps = model_runner.vllm_config.num_scheduled_spec_tokens
+     decode_query_len = model_runner.decode_query_len if num_spec_steps else 1
+     num_draft_slots = _num_draft_slots(model_runner)
++    draft_seq_cap = None
++    if num_spec_steps and model_runner.speculative_config is not None:
++        draft_seq_cap = (
++            model_runner.speculative_config.speculator_config.max_num_draft_seqs(
++                model_runner.max_num_tokens
++            )
++        )
++        if draft_seq_cap is None:
++            draft_seq_cap = model_runner.max_num_tokens // decode_query_len
+     if spread_prefills:
+         num_requested = _cap_num_warmup_reqs(model_runner, model_runner.max_num_reqs, 1)
+         if num_requested <= cdiv(num_tokens, max_prefill_len):
+@@ -315,6 +324,12 @@ def run_mixed_prefill_decode_warmup(
+             cdiv(num_tokens - decode_scheduled_tokens, max_prefill_len),
+             max_prefill_reqs,
+         )
++    if draft_seq_cap is not None:
++        num_prefill_reqs = min(
++            num_prefill_reqs,
++            draft_seq_cap - num_decode_reqs,
++        )
++        num_prefill_reqs = max(num_prefill_reqs, 0)
+     num_warmup_reqs = num_decode_reqs + num_prefill_reqs
+     num_tokens = min(
+         num_tokens, decode_scheduled_tokens + num_prefill_reqs * max_prefill_len
+@@ -336,6 +351,11 @@ def run_mixed_prefill_decode_warmup(
+     if not spread_prefills:
+         # The draft slots may have trimmed the tokens to fewer prompts.
+         num_prefill_reqs = cdiv(total_prefill_len, max_prefill_len)
++    if draft_seq_cap is not None:
++        num_prefill_reqs = max(
++            min(num_prefill_reqs, draft_seq_cap - num_decode_reqs),
++            0,
++        )
+     # Full-length prompts first, then the remainder.
+     prefill_lens = _pack_prefill_lens(
+         total_prefill_len, num_prefill_reqs, max_prefill_len
+diff --git a/vllm/v1/kv_cache_interface.py b/vllm/v1/kv_cache_interface.py
+index a9e4778047db..494711b74847 100644
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
+@@ -8,7 +8,7 @@
+ from dataclasses import dataclass, field, replace
+ from enum import IntEnum, StrEnum, unique
+ from fractions import Fraction
+-from functools import cached_property
++from functools import cached_property, lru_cache
+ from itertools import product
+ from math import prod
+ from typing import TYPE_CHECKING, NamedTuple, Self
+@@ -370,30 +370,16 @@ def split(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+         assert cache.element_size() == 1, "split takes a byte page view"
+         num_blocks, _, page_states, _ = cache.shape
+         block_stride, head_stride, state_stride, _ = cache.stride()
+-        tokens = (
+-            page_states * self.tokens_per_state
+-            if self.tokens_per_state > 0
+-            else self.block_size
+-        )
+-        # Each component is a dense `[H, N, C]` at its offset in every block,
+-        # with its heads and states in the order the page stores its own.
+         layout = (
+             KVCacheLayout.LBHNC if head_stride >= state_stride else KVCacheLayout.LBNHC
+         )
+-        views = {}
+-        offset = cache.storage_offset()
+-        for name, spec in self.components.items():
+-            _, heads, states, content = compute_layer_kv_cache_shape_bytes(
+-                spec, 1, tokens
+-            )
+-            _, *strides = compute_layout_strides(
+-                spec, 1, 1, layout, tokens, (None, block_stride, None, None, None)
+-            )
+-            views[name] = view = cache.as_strided(
+-                (num_blocks, heads, states, content), strides, offset
++        base = cache.storage_offset()
++        return {
++            name: cache.as_strided((num_blocks, *shape), strides, base + offset)
++            for name, shape, strides, offset in _component_layout(
++                self, page_states, layout, block_stride
+             )
+-            offset += round_up(view[0].numel(), self.component_alignment)
+-        return views
++        }
+
+     def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+         """Each component's views, sliced by its own spec."""
+@@ -433,6 +419,32 @@ def group_kernel_blocks(cache: torch.Tensor, num_blocks: int) -> torch.Tensor:
+     return cache.unflatten(0, (num_blocks, -1))
+
+
++@lru_cache
++def _component_layout(
++    page: MultiComponentSpec, page_states: int, layout: KVCacheLayout, block_stride: int
++) -> tuple[tuple[str, tuple[int, ...], tuple[int, ...], int], ...]:
++    """Reuse per-page geometry across layers without retaining cache tensors."""
++    tokens = (
++        page_states * page.tokens_per_state
++        if page.tokens_per_state > 0
++        else page.block_size
++    )
++    if isinstance(tokens, Fraction):
++        assert tokens.denominator == 1, "A page must span a whole number of tokens."
++        tokens = tokens.numerator
++    # Each component is a dense [H, N, C] in the physical order of its page.
++    parts = []
++    offset = 0
++    for name, spec in page.components.items():
++        shape = compute_layer_kv_cache_shape_bytes(spec, 1, tokens)[1:]
++        strides = compute_layout_strides(
++            spec, 1, 1, layout, tokens, (None, block_stride, None, None, None)
++        )[1:]
++        parts.append((name, shape, strides, offset))
++        offset += round_up(prod(shape), page.component_alignment)
++    return tuple(parts)
++
++
+ def compute_layer_kv_cache_shape_bytes(
+     spec: KVCacheSpec,
+     num_blocks: int,

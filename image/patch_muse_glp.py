@@ -26,8 +26,8 @@ MARKER = "# [muse-glp] optional post-layer residual projection"
 
 root = Path(vllm.__file__).resolve().parent
 
-# 1. Patch vllm/model_executor/models/muse_glimmer.py
-mg_path = root / "model_executor/models/muse_glimmer.py"
+# 1. Patch vllm/models/muse_glimmer/common/model.py
+mg_path = root / "models/muse_glimmer/common/model.py"
 src = mg_path.read_text()
 
 if MARKER not in src:
@@ -41,7 +41,7 @@ if MARKER not in src:
         {MARKER}
         self._glp_active = False
         self._glp_default_alpha = 0.0
-        from vllm.model_executor.models.muse_glp import load_glp_from_env
+        from vllm.models.muse_glimmer.common.muse_glp import load_glp_from_env
 
         _glp_spec = load_glp_from_env(
             num_layers=int(config.num_hidden_layers),
@@ -78,25 +78,22 @@ if MARKER not in src:
     assert src.count(old_init) == 1, f"anchor old_init count={src.count(old_init)}"
     src = src.replace(old_init, new_init, 1)
 
-    old_loop = """        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
-        ):
-            hidden_states, residual = layer(positions, hidden_states, residual)
-            self._maybe_add_hidden_state(
-                aux_hidden_states, layer_idx + 1, hidden_states, None
-            )"""
-
-    new_loop = """        _glp_alpha = (
+    old_fuse = "        fuse = self.fuse_across_layers and hidden_states.dtype == torch.bfloat16"
+    new_fuse = """        fuse = (
+            not self._glp_active
+            and self.fuse_across_layers
+            and hidden_states.dtype == torch.bfloat16
+        )
+        _glp_alpha = (
             self._glp_token_alpha[: hidden_states.shape[0]].unsqueeze(-1)
             if self._glp_active
             else None
-        )
-        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
-        ):
-            hidden_states, residual = layer(positions, hidden_states, residual)
+        )"""
+    assert src.count(old_fuse) == 1, f"anchor old_fuse count={src.count(old_fuse)}"
+    src = src.replace(old_fuse, new_fuse, 1)
+
+    old_tap = "            normalized = residual if next_input_norm is not None else None"
+    new_tap = """            normalized = residual if next_input_norm is not None else None
             if self._glp_active:
                 _glp_dirs = self._glp_steer[layer_idx]
                 _glp_h = hidden_states.float()
@@ -104,13 +101,9 @@ if MARKER not in src:
                 _glp_proj = torch.matmul(
                     (_glp_coeff * self._glp_dir_scales) * _glp_alpha, _glp_dirs
                 )
-                hidden_states = (_glp_h - _glp_proj).to(hidden_states.dtype)
-            self._maybe_add_hidden_state(
-                aux_hidden_states, layer_idx + 1, hidden_states, None
-            )"""
-
-    assert src.count(old_loop) == 1, f"anchor old_loop count={src.count(old_loop)}"
-    src = src.replace(old_loop, new_loop, 1)
+                hidden_states = (_glp_h - _glp_proj).to(hidden_states.dtype)"""
+    assert src.count(old_tap) == 1, f"anchor old_tap count={src.count(old_tap)}"
+    src = src.replace(old_tap, new_tap, 1)
     mg_path.write_text(src)
     print(f"Patched {mg_path}")
 
@@ -133,7 +126,7 @@ if MARKER not in mr:
     new_add = """            self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
             _glp_inner = getattr(self.model, "model", None)
             if getattr(_glp_inner, "_glp_active", False):
-                from vllm.model_executor.models.muse_glp import extract_request_alpha
+                from vllm.models.muse_glimmer.common.muse_glp import extract_request_alpha
 
                 if not hasattr(self, "_muse_glp_req_alpha"):
                     self._muse_glp_req_alpha = {}
@@ -150,7 +143,7 @@ if MARKER not in mr:
         if batch_desc.cg_mode == CUDAGraphMode.FULL:"""
     new_run = """        _glp_inner = getattr(self.model, "model", None)
         if getattr(_glp_inner, "_glp_active", False):
-            from vllm.model_executor.models.muse_glp import fill_token_alpha_buffer
+            from vllm.models.muse_glimmer.common.muse_glp import fill_token_alpha_buffer
 
             fill_token_alpha_buffer(
                 _glp_inner._glp_token_alpha,
@@ -176,7 +169,7 @@ if MARKER not in ip:
     old_salt = """            cache_salt=decoder_input.get("cache_salt"),"""
     new_salt = f"""            {MARKER}
             cache_salt=__import__(
-                "vllm.model_executor.models.muse_glp",
+                "vllm.models.muse_glimmer.common.muse_glp",
                 fromlist=["salt_cache_for_glp"],
             ).salt_cache_for_glp(
                 decoder_input.get("cache_salt"),

@@ -1,5 +1,6 @@
-ARG BASE_IMAGE=vllm/vllm-openai@sha256:5b98bd1ff3a05d6769438a24fdf2b700a6a97fd34a2981379d49f8b28c65e903
+ARG BASE_IMAGE=vllm/vllm-openai@sha256:c99338b3803c0e18f6f7d46994a286a14585694f00c35e424049df3219ae1964
 FROM ${BASE_IMAGE}
+COPY patch_vllm_startup.patch patch_muse_decode_kernels.patch /tmp/
 COPY patch_nvfp4_kv_page.py /tmp/patch_nvfp4_kv_page.py
 COPY patch_muse_api.py /tmp/patch_muse_api.py
 COPY patch_xqa_splits.py /tmp/patch_xqa_splits.py
@@ -20,16 +21,18 @@ COPY muse_sm120_fusions.py /tmp/muse_sm120_fusions.py
 COPY patch_sm120_fusions.py /tmp/patch_sm120_fusions.py
 RUN set -eux; \
     SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_vllm_startup.patch; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_muse_decode_kernels.patch; \
     python3 -I /tmp/patch_nvfp4_kv_page.py; \
     python3 -I /tmp/patch_muse_api.py; \
     python3 -I /tmp/patch_xqa_splits.py; \
     python3 -I /tmp/patch_muse_fusions.py; \
-    mv /tmp/muse_glp.py "${SITE_PACKAGES}/vllm/model_executor/models/"; \
+    mv /tmp/muse_glp.py "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/"; \
     python3 -I /tmp/patch_muse_glp.py; \
     nvcc -O3 -std=c++20 -shared -Xcompiler -fPIC \
       -gencode arch=compute_120a,code=sm_120a \
       /tmp/muse_sm120_fusions.cu -o /usr/local/lib/libmuse_sm120_fusions.so; \
-    mv /tmp/muse_sm120_fusions.py "${SITE_PACKAGES}/vllm/model_executor/models/"; \
+    mv /tmp/muse_sm120_fusions.py "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/"; \
     python3 -I /tmp/patch_sm120_fusions.py; \
     mv /tmp/muse_scheduler.py "${SITE_PACKAGES}/vllm/v1/core/sched/"; \
     mv /tmp/muse_token_cache.py "${SITE_PACKAGES}/vllm/renderers/"; \
@@ -43,9 +46,13 @@ RUN set -eux; \
     mv /tmp/sm120_swa_splitkv.py "${SITE_PACKAGES}/vllm/v1/attention/ops/"; \
     python3 -I /tmp/patch_sm120_swa.py; \
     python3 -m py_compile \
-      "${SITE_PACKAGES}/vllm/model_executor/models/muse_glimmer.py" \
-      "${SITE_PACKAGES}/vllm/model_executor/models/muse_glp.py" \
-      "${SITE_PACKAGES}/vllm/model_executor/models/muse_sm120_fusions.py" \
+      "${SITE_PACKAGES}/vllm/utils/flashinfer.py" \
+      "${SITE_PACKAGES}/vllm/v1/kv_cache_interface.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/warmup.py" \
+      "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/kernels.py" \
+      "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/model.py" \
+      "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/muse_glp.py" \
+      "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/muse_sm120_fusions.py" \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/model_runner.py" \
       "${SITE_PACKAGES}/vllm/v1/engine/input_processor.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/qwen3_dflash.py" \
@@ -68,4 +75,4 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/v1/attention/backends/muse_sm120_nvfp4_prefill.py" \
       "${SITE_PACKAGES}/flashinfer/prefill.py" \
       "${SITE_PACKAGES}/flashinfer/xqa.py"; \
-    rm -f /tmp/patch_*.py /tmp/sm120_nvfp4_prefill.cu /tmp/muse_sm120_fusions.cu
+    rm -f /tmp/patch_*.py /tmp/patch_*.patch /tmp/sm120_nvfp4_prefill.cu /tmp/muse_sm120_fusions.cu

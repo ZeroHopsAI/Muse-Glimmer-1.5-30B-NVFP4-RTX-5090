@@ -92,8 +92,7 @@ def sm120_fusions_available() -> bool:
         return False
     if not torch.cuda.is_available():
         return False
-    major, _ = torch.cuda.get_device_capability()
-    if major < 10:
+    if torch.cuda.get_device_capability() != (12, 0):
         return False
     return _load_lib() is not None
 
