@@ -1,6 +1,6 @@
 ARG BASE_IMAGE=vllm/vllm-openai@sha256:c99338b3803c0e18f6f7d46994a286a14585694f00c35e424049df3219ae1964
 FROM ${BASE_IMAGE}
-COPY patch_vllm_startup.patch patch_muse_decode_kernels.patch /tmp/
+COPY patch_vllm_startup.patch patch_muse_decode_kernels.patch patch_dflash_prefix_reuse.patch /tmp/
 COPY patch_nvfp4_kv_page.py /tmp/patch_nvfp4_kv_page.py
 COPY patch_muse_api.py /tmp/patch_muse_api.py
 COPY patch_xqa_splits.py /tmp/patch_xqa_splits.py
@@ -23,6 +23,7 @@ RUN set -eux; \
     SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
     patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_vllm_startup.patch; \
     patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_muse_decode_kernels.patch; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_dflash_prefix_reuse.patch; \
     python3 -I /tmp/patch_nvfp4_kv_page.py; \
     python3 -I /tmp/patch_muse_api.py; \
     python3 -I /tmp/patch_xqa_splits.py; \
@@ -57,6 +58,7 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/v1/engine/input_processor.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/qwen3_dflash.py" \
       "${SITE_PACKAGES}/vllm/models/common/ops/draft_context_kv.py" \
+      "${SITE_PACKAGES}/vllm/v1/core/single_type_kv_cache_manager.py" \
       "${SITE_PACKAGES}/vllm/v1/core/kv_cache_planning.py" \
       "${SITE_PACKAGES}/vllm/v1/core/sched/muse_scheduler.py" \
       "${SITE_PACKAGES}/vllm/renderers/muse_token_cache.py" \
