@@ -1,0 +1,1351 @@
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index f63db1c..56c3491 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -623,6 +623,30 @@ class SpeculativeConfig:
+     """Deprecated and has no effect: the GPU suffix speculator always drafts
+     `num_speculative_tokens` tokens."""
+ 
++    suffix_cascade_min_match: int = 0
++    """Minimum suffix match length (in tokens) required for the GPU suffix
++    speculator to override a neural draft model (e.g. DFlash/DFlash2, EAGLE,
++    MTP). Set 0 (default) to disable suffix cascading; set >= 1 (e.g. 4 or 6)
++    to cascade GPU suffix matching ahead of the neural drafter."""
++
++    suffix_cascade_min_valid: int = 4
++    """Minimum number of valid suffix draft tokens required before a suffix
++    match overrides the neural draft model (only used when
++    `suffix_cascade_min_match > 0`)."""
++
++    suffix_cascade_neural_tokens: int | None = None
++    """Optional draft token count for the inner neural drafter when cascading
++    with a wider suffix window (`num_speculative_tokens > neural_tokens`, e.g.
++    `num_speculative_tokens=32` with DFlash-2 `block_size=16` -> `15`). When
++    unset on DFlash/DFlash2 and `num_speculative_tokens` exceeds
++    `block_size - 1`, defaults automatically to `block_size - 1`."""
++
++    suffix_head_keep: int = Field(default=8192, ge=0)
++    """Prompt tokens pinned ahead of the cascade's rolling local suffix tail."""
++
++    suffix_lookup_skip: bool = False
++    """Skip the DFlash-2 query pass when every decoding row has a full match."""
++
+     draft_load_config: LoadConfig | None = None
+     """Load config for the draft model. If not specified, will use the load
+     config from the target model."""
+@@ -830,6 +854,11 @@ class SpeculativeConfig:
+             "suffix_decoding_corpus_tokens",
+             "suffix_decoding_max_spec_factor",
+             "suffix_decoding_min_token_prob",
++            "suffix_cascade_min_match",
++            "suffix_cascade_min_valid",
++            "suffix_cascade_neural_tokens",
++            "suffix_head_keep",
++            "suffix_lookup_skip",
+             "draft_load_config",
+             "rejection_sample_method",
+             "synthetic_acceptance_rates",
+@@ -1706,6 +1735,119 @@ class SpeculativeConfig:
+                     "parallelism."
+                 )
+ 
++        if self.suffix_cascade_min_match < 0:
++            raise ValueError(
++                f"suffix_cascade_min_match={self.suffix_cascade_min_match} must be >= 0"
++            )
++        if self.suffix_cascade_min_valid < 1:
++            raise ValueError(
++                f"suffix_cascade_min_valid={self.suffix_cascade_min_valid} must be >= 1"
++            )
++        if self.suffix_cascade_min_match == 0:
++            if self.suffix_lookup_skip:
++                raise ValueError(
++                    "suffix_lookup_skip requires suffix_cascade_min_match > 0."
++                )
++            if self.suffix_cascade_neural_tokens is not None:
++                raise ValueError(
++                    "suffix_cascade_neural_tokens requires "
++                    "suffix_cascade_min_match > 0."
++                )
++        else:
++            if not issubclass(config_cls, DraftModelSpeculatorConfig):
++                raise ValueError(
++                    "suffix_cascade_min_match > 0 requires a draft-model "
++                    f"speculator; got method={self.custom_method or self.method!r}."
++                )
++            if config_cls.drafts_trees:
++                raise ValueError("Suffix cascading requires chain drafting.")
++            if self.draft_early_exit:
++                raise ValueError(
++                    "suffix_cascade_min_match > 0 is not supported with "
++                    "draft_early_exit."
++                )
++            if self.suffix_decoding_max_tree_depth < 1:
++                raise ValueError(
++                    f"suffix_decoding_max_tree_depth="
++                    f"{self.suffix_decoding_max_tree_depth} must be >= 1"
++                )
++            if self.suffix_cascade_min_match > self.suffix_decoding_max_tree_depth:
++                raise ValueError(
++                    f"suffix_cascade_min_match={self.suffix_cascade_min_match} "
++                    f"cannot exceed suffix_decoding_max_tree_depth="
++                    f"{self.suffix_decoding_max_tree_depth}"
++                )
++            if (
++                self.num_speculative_tokens is not None
++                and self.suffix_cascade_min_valid > self.num_speculative_tokens
++            ):
++                raise ValueError(
++                    f"suffix_cascade_min_valid={self.suffix_cascade_min_valid} "
++                    f"cannot exceed num_speculative_tokens="
++                    f"{self.num_speculative_tokens}"
++                )
++            if not 0 <= self.suffix_decoding_corpus_tokens < (1 << 31):
++                raise ValueError(
++                    f"suffix_decoding_corpus_tokens="
++                    f"{self.suffix_decoding_corpus_tokens} must be in [0, 2**31)"
++                )
++            if self.suffix_decoding_max_cached_requests < 0:
++                raise ValueError(
++                    f"suffix_decoding_max_cached_requests="
++                    f"{self.suffix_decoding_max_cached_requests} must be >= 0"
++                )
++            if self.suffix_cascade_neural_tokens is None:
++                dflash_cfg = (
++                    getattr(self.draft_model_config.hf_config, "dflash_config", None)
++                    if self.draft_model_config is not None
++                    else None
++                )
++                block_size = (
++                    dflash_cfg.get("block_size")
++                    if isinstance(dflash_cfg, dict)
++                    else None
++                )
++                if (
++                    isinstance(block_size, int)
++                    and block_size > 1
++                    and self.num_speculative_tokens is not None
++                    and self.num_speculative_tokens > block_size - 1
++                ):
++                    self.suffix_cascade_neural_tokens = block_size - 1
++            if self.suffix_cascade_neural_tokens is not None and (
++                self.num_speculative_tokens is None
++                or not 1
++                <= self.suffix_cascade_neural_tokens
++                <= self.num_speculative_tokens
++            ):
++                raise ValueError(
++                    f"suffix_cascade_neural_tokens="
++                    f"{self.suffix_cascade_neural_tokens} "
++                    f"must be in [1, num_speculative_tokens="
++                    f"{self.num_speculative_tokens}]"
++                )
++            if self.suffix_lookup_skip:
++                from vllm.v1.worker.gpu.spec_decode.dflash2.config import (
++                    DFlash2SpeculatorConfig,
++                )
++
++                if not issubclass(config_cls, DFlash2SpeculatorConfig):
++                    raise ValueError("suffix_lookup_skip requires DFlash-2.")
++                if self.suffix_cascade_neural_tokens not in (
++                    None,
++                    self.num_speculative_tokens,
++                ):
++                    raise ValueError(
++                        "suffix_lookup_skip requires equal suffix and neural widths."
++                    )
++                parallel = self.target_parallel_config
++                if parallel is not None and (
++                    parallel.world_size != 1
++                    or parallel.data_parallel_size != 1
++                    or parallel.enable_eplb
++                ):
++                    raise ValueError("suffix_lookup_skip requires single-GPU serving.")
++
+         return self
+ 
+     @property
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 8b87ec9..7033b69 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -321,9 +321,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+         self.num_speculative_steps = vllm_config.num_speculative_tokens
+         num_prefill_lookahead = max(1, vllm_config.num_prefill_lookahead_tokens)
+-        use_dense_all_token_ids = (
+-            self.speculative_config is not None
+-            and self.speculative_config.speculator_config.prefer_dense_token_history
++        use_dense_all_token_ids = self.speculative_config is not None and (
++            self.speculative_config.speculator_config.prefer_dense_token_history
++            or self.speculative_config.suffix_cascade_min_match > 0
+         )
+ 
+         # General request states.
+diff --git a/vllm/v1/worker/gpu/spec_decode/__init__.py b/vllm/v1/worker/gpu/spec_decode/__init__.py
+index 6ec9afd..6e0dab2 100644
+--- a/vllm/v1/worker/gpu/spec_decode/__init__.py
++++ b/vllm/v1/worker/gpu/spec_decode/__init__.py
+@@ -44,6 +44,59 @@ def init_speculator(
+         )
+     # BaseSpeculator doesn't define the constructor signature.
+     factory = cast(Callable[..., "BaseSpeculator"], speculator_cls)
++    if speculative_config.suffix_cascade_min_match > 0:
++        import copy
++
++        from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
++        from vllm.v1.worker.gpu.spec_decode.suffix.cascade import (
++            SuffixCascadeSpeculator,
++        )
++        from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
++
++        k_neural = (
++            speculative_config.suffix_cascade_neural_tokens
++            or speculative_config.num_speculative_tokens
++        )
++        inner_vllm_config = copy.copy(vllm_config)
++        inner_spec = copy.copy(speculative_config)
++        inner_spec.num_speculative_tokens = k_neural
++        inner_spec.suffix_cascade_min_match = 0
++        inner_spec.suffix_cascade_neural_tokens = None
++        schedule = getattr(inner_spec, "num_speculative_tokens_per_batch_size", None)
++        if schedule is not None:
++            inner_spec.num_speculative_tokens_per_batch_size = [
++                (lo, hi, min(k, k_neural)) for lo, hi, k in schedule
++            ]
++        inner_vllm_config.speculative_config = inner_spec
++        comp_cfg = getattr(vllm_config, "compilation_config", None)
++        if (
++            comp_cfg is not None
++            and k_neural != speculative_config.num_speculative_tokens
++        ):
++            inner_comp = copy.copy(comp_cfg)
++            inner_comp.cudagraph_capture_sizes = None
++            inner_comp.max_cudagraph_capture_size = None
++            inner_vllm_config.compilation_config = inner_comp
++            if hasattr(inner_vllm_config, "_set_cudagraph_sizes"):
++                inner_vllm_config._set_cudagraph_sizes()
++
++        if "req_states" in inspect.signature(factory).parameters:
++            neural = factory(inner_vllm_config, device, req_states=req_states)
++        else:
++            neural = factory(inner_vllm_config, device)
++        if not isinstance(neural, DraftModelSpeculator):
++            raise TypeError(
++                "suffix_cascade_min_match > 0 requires a DraftModelSpeculator, "
++                f"got {type(neural).__name__}."
++            )
++        suffix = SuffixSpeculator(vllm_config, device, req_states=req_states)
++        return SuffixCascadeSpeculator(
++            vllm_config=vllm_config,
++            device=device,
++            req_states=req_states,
++            neural=neural,
++            suffix=suffix,
++        )
+     if "req_states" in inspect.signature(factory).parameters:
+         return factory(vllm_config, device, req_states=req_states)
+     return factory(vllm_config, device)
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/config.py b/vllm/v1/worker/gpu/spec_decode/dflash/config.py
+index 006e293..ea57ef7 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/config.py
+@@ -165,13 +165,21 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
+     @property
+     def num_query_tokens(self) -> int:
+         """Query tokens per request in one draft forward pass."""
+-        return self.num_speculative_tokens + (0 if self.sample_from_anchor else 1)
++        k = self.num_speculative_tokens
++        if (
++            self.spec_config.suffix_cascade_min_match > 0
++            and self.spec_config.suffix_cascade_neural_tokens is not None
++        ):
++            k = self.spec_config.suffix_cascade_neural_tokens
++        return k + (0 if self.sample_from_anchor else 1)
+ 
+     @property
+     def num_lookahead_tokens(self) -> int:
+-        return self.num_query_tokens if self.num_scheduled_spec_tokens else 0
++        if not self.num_scheduled_spec_tokens:
++            return 0
++        return max(self.num_speculative_tokens, self.num_query_tokens)
+ 
+     def max_num_draft_seqs(self, max_num_batched_tokens: int) -> int | None:
+-        # The draft pass has num_lookahead_tokens queries for every request.
+-        num_queries = self.num_lookahead_tokens
++        # The draft pass has num_query_tokens queries for every request.
++        num_queries = self.num_query_tokens if self.num_scheduled_spec_tokens else 0
+         return max_num_batched_tokens // num_queries if num_queries else None
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+index 40c6c19..6b61ef6 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -844,6 +844,11 @@ class DFlashSpeculator(DraftModelSpeculator):
+                 last_hidden_states,
+                 aux_hidden_states,
+                 dummy_run,
++                anchor_args=(
++                    (num_reqs, input_batch.query_start_loc, num_rejected)
++                    if self.speculative_config.suffix_lookup_skip
++                    else None
++                ),
+             )
+             return self.draft_tokens[:num_reqs]
+ 
+diff --git a/vllm/v1/worker/gpu/spec_decode/suffix/cascade.py b/vllm/v1/worker/gpu/spec_decode/suffix/cascade.py
+new file mode 100644
+index 0000000..9840067
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/suffix/cascade.py
+@@ -0,0 +1,689 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Cascaded GPU Suffix -> Neural Draft Model speculator for Model Runner V2.
++
++Runs the zero-host-sync Triton `SuffixSpeculator` alongside a
++`DraftModelSpeculator` (such as DFlash, DFlash2, EAGLE3, or MTP) and merges
++proposals per request on GPU:
++
++* Requests with a strong suffix match (`match_len >= min_match` and
++  `num_valid >= min_valid`, e.g. code edits, file rewrites, boilerplate) emit
++  up to `W = num_speculative_tokens` suffix tokens (including wider windows
++  such as `W = 32/64` exceeding a DFlash-2 checkpoint's `block_size - 1 = 15`).
++* Requests without a strong suffix match keep the neural drafter's proposals
++  (`0..K_neural`) unchanged, with zero confidence on trailing slots `K_neural..W`
++  so adaptive verification trims them without wasted target compute.
++* When probabilistic `draft_logits` caching is active (`temperature > 0`),
++  suffix-selected positions receive an exact one-hot draft distribution
++  (`0.0` at the suffix token, `-inf` elsewhere) so rejection sampling remains
++  mathematically lossless.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterable
++from typing import TYPE_CHECKING, Any
++
++import torch
++
++from vllm.config import VllmConfig
++from vllm.config.compilation import CUDAGraphMode
++from vllm.triton_utils import tl, triton
++from vllm.v1.worker.gpu.input_batch import InputBatch
++from vllm.v1.worker.gpu.spec_decode.draft_logits import (
++    DraftLogitsCache,
++    draft_logits_row,
++)
++from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
++from vllm.v1.worker.gpu.spec_decode.suffix.speculator import SuffixSpeculator
++
++if TYPE_CHECKING:
++    from vllm.v1.core.sched.output import NewRequestData
++    from vllm.v1.worker.gpu.dp_utils import DPSyncState
++    from vllm.v1.worker.gpu.pcp_manager import PCPManager
++    from vllm.v1.worker.gpu.sample.sampler import Sampler
++    from vllm.v1.worker.gpu.states import RequestState
++    from vllm.v1.worker.utils import AttentionGroup
++
++
++@triton.jit
++def _all_active_rows_hit_kernel(
++    sampled_ptr,
++    valid_ptr,
++    match_ptr,
++    result_ptr,
++    B: tl.constexpr,
++    BLOCK: tl.constexpr,
++    MIN_MATCH: tl.constexpr,
++    MIN_VALID: tl.constexpr,
++):
++    rows = tl.arange(0, BLOCK)
++    active = tl.load(sampled_ptr + rows, mask=rows < B, other=0) > 0
++    valid = tl.load(valid_ptr + rows, mask=rows < B, other=0)
++    match_len = tl.load(match_ptr + rows, mask=rows < B, other=0)
++    miss = active & ((valid < MIN_VALID) | (match_len < MIN_MATCH))
++    tl.store(result_ptr, tl.max(active.to(tl.int32), 0) > tl.max(miss.to(tl.int32), 0))
++
++
++@triton.jit
++def _suffix_cascade_merge_kernel(
++    suffix_drafts_ptr,  # *int64  [B, W]
++    suffix_stride,
++    suffix_num_valid_ptr,  # *int32  [B]
++    suffix_match_len_ptr,  # *int32  [B]
++    neural_drafts_ptr,  # *int64  [B, K_NEURAL] (or int32)
++    neural_stride,
++    last_sampled_ptr,  # *int64  [max_num_reqs]
++    idx_mapping_ptr,  # *int32  [B]
++    num_sampled_ptr,  # *int32  [B]
++    out_drafts_ptr,  # *int64  [B, W]
++    out_stride,
++    used_suffix_ptr,  # *int8   [B]
++    suffix_conf_ptr,  # *fp32   [B, W] (optional)
++    neural_conf_ptr,  # *fp32   [B, K_NEURAL] (optional)
++    out_conf_ptr,  # *fp32   [B, W] (optional)
++    suffix_last_bucket_ptr,  # *int32  [max_num_reqs] (optional)
++    neural_valid_ptr,  # *bool   [max_num_reqs, K_NEURAL] (optional)
++    neural_valid_stride,
++    eff_k_neural,
++    min_match: tl.constexpr,
++    min_valid: tl.constexpr,
++    W: tl.constexpr,
++    K_NEURAL: tl.constexpr,
++    W_PO2: tl.constexpr,
++    ADAPTIVE: tl.constexpr,
++    HAS_NEURAL_VALID: tl.constexpr,
++):
++    b = tl.program_id(0).to(tl.int64)
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    num_sampled = tl.load(num_sampled_ptr + b)
++    last_tok = tl.load(last_sampled_ptr + req).to(tl.int64)
++    n_valid = tl.load(suffix_num_valid_ptr + b)
++    m_len = tl.load(suffix_match_len_ptr + b)
++
++    use_suffix = (m_len >= min_match) & (n_valid >= min_valid) & (num_sampled > 0)
++    tl.store(used_suffix_ptr + b, use_suffix.to(tl.int8))
++
++    j = tl.arange(0, W_PO2).to(tl.int64)
++    w_mask = j < W
++    s_mask = w_mask & (j < n_valid)
++    n_mask = w_mask & (j < eff_k_neural)
++
++    s_tok = tl.load(suffix_drafts_ptr + b * suffix_stride + j, mask=s_mask, other=0).to(
++        tl.int64
++    )
++    n_tok = tl.load(neural_drafts_ptr + b * neural_stride + j, mask=n_mask, other=0).to(
++        tl.int64
++    )
++
++    s_out = tl.where(j < n_valid, s_tok, last_tok)
++    n_out = tl.where(j < eff_k_neural, n_tok, last_tok)
++    out = tl.where(use_suffix, s_out, n_out)
++    tl.store(out_drafts_ptr + b * out_stride + j, out, mask=w_mask)
++
++    if ADAPTIVE:
++        s_conf = tl.load(
++            suffix_conf_ptr + b * suffix_stride + j, mask=s_mask, other=0.0
++        )
++        n_conf = tl.load(
++            neural_conf_ptr + b * neural_stride + j, mask=n_mask, other=0.0
++        )
++        conf = tl.where(
++            use_suffix,
++            tl.where(j < n_valid, s_conf, 0.0),
++            tl.where(j < eff_k_neural, n_conf, 0.0),
++        )
++        tl.store(out_conf_ptr + b * out_stride + j, conf, mask=w_mask)
++        # Keep each speculator's online acceptance stats uncontaminated by
++        # verdicts on drafts proposed by the other speculator.
++        if not use_suffix:
++            tl.store(suffix_last_bucket_ptr + req, -1)
++        elif HAS_NEURAL_VALID:
++            nv_mask = j < K_NEURAL
++            tl.store(
++                neural_valid_ptr + req * neural_valid_stride + j,
++                False,
++                mask=nv_mask,
++            )
++
++
++@triton.jit
++def _suffix_cascade_sparse_logits_kernel(
++    draft_logits_ptr,  # *fp32/bf16 [num_rows, W, V]
++    logits_stride_0,
++    logits_stride_1,
++    vocab_size,
++    row_mapping_ptr,  # *int32 [max_num_reqs] or None
++    idx_mapping_ptr,  # *int32 [B]
++    used_suffix_ptr,  # *int8  [B]
++    out_drafts_ptr,  # *int64 [B, W]
++    out_stride,
++    prev_suffix_tok_ptr,  # *int64 [num_rows, W]  (-1 if none written)
++    cached_cand_ptr,  # *int64 [num_rows, K_NEURAL, TOP_K] (optional)
++    eff_k_neural,
++    HAS_SPARSE_CAND: tl.constexpr,
++    TOP_K: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    W: tl.constexpr,
++    K_NEURAL: tl.constexpr,
++):
++    """Maintain exact one-hot draft logits (`0.0` at suffix token, `-inf`
++    elsewhere) for suffix-selected slots and trailing filler slots
++    `eff_k_neural..W` when the neural speculator writes sparse top-k candidate
++    logits (DFlash2).
++    """
++    flat = tl.program_id(0).to(tl.int64)
++    b = flat // W
++    step = flat % W
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    row = draft_logits_row(req, row_mapping_ptr)
++    if row < 0:
++        return
++
++    slot_base = draft_logits_ptr + row * logits_stride_0 + step * logits_stride_1
++    prev_ptr = prev_suffix_tok_ptr + row * W + step
++    prev_tok = tl.load(prev_ptr)
++    use_suffix = tl.load(used_suffix_ptr + b) != 0
++    is_trailing = step >= eff_k_neural
++
++    # Clear any stale one-hot token from an earlier suffix step unless the
++    # neural drafter owns this slot and already overwrote it. For sparse
++    # neural writers, the previous suffix token may sit outside the new top-k
++    # candidate set, so always clear it first before re-applying if needed.
++    if (prev_tok >= 0) & (prev_tok < vocab_size):
++        # Only clear when we are about to overwrite with suffix/trailing OR
++        # when neural didn't just write that exact token; for sparse DFlash2,
++        # if neural owns this step, we clear prev_tok only if prev_tok is not
++        # among cached_cand.
++        clear_prev = use_suffix | is_trailing
++        if (not clear_prev) and HAS_SPARSE_CAND:
++            k_offs = tl.arange(0, BLOCK_K)
++            k_mask = k_offs < TOP_K
++            cands = tl.load(
++                cached_cand_ptr + (row * K_NEURAL + step) * TOP_K + k_offs,
++                mask=k_mask,
++                other=-1,
++            )
++            in_cands = tl.sum((cands == prev_tok).to(tl.int32), axis=0) > 0
++            clear_prev = not in_cands
++        if clear_prev:
++            tl.store(slot_base + prev_tok, -float("inf"))
++
++    if use_suffix | is_trailing:
++        if HAS_SPARSE_CAND and (step < K_NEURAL):
++            k_offs = tl.arange(0, BLOCK_K)
++            k_mask = k_offs < TOP_K
++            cands = tl.load(
++                cached_cand_ptr + (row * K_NEURAL + step) * TOP_K + k_offs,
++                mask=k_mask,
++                other=0,
++            )
++            valid_cands = k_mask & (cands >= 0) & (cands < vocab_size)
++            tl.store(slot_base + cands, -float("inf"), mask=valid_cands)
++        tok = tl.load(out_drafts_ptr + b * out_stride + step)
++        if (tok >= 0) & (tok < vocab_size):
++            tl.store(slot_base + tok, 0.0)
++            tl.store(prev_ptr, tok)
++        else:
++            tl.store(prev_ptr, -1)
++    else:
++        tl.store(prev_ptr, -1)
++
++
++@triton.jit
++def _suffix_cascade_dense_logits_kernel(
++    draft_logits_ptr,  # *fp32/bf16 [num_rows, W, V]
++    logits_stride_0,
++    logits_stride_1,
++    vocab_size,
++    row_mapping_ptr,  # *int32 [max_num_reqs] or None
++    idx_mapping_ptr,  # *int32 [B]
++    used_suffix_ptr,  # *int8  [B]
++    out_drafts_ptr,  # *int64 [B, W]
++    out_stride,
++    prev_suffix_tok_ptr,  # *int64 [num_rows, W]: -2 dirty, -1 -inf, >=0 one-hot
++    eff_k_neural,
++    W: tl.constexpr,
++    K_NEURAL: tl.constexpr,
++    BLOCK_V: tl.constexpr,
++):
++    """Maintain exact one-hot draft logits (`0.0` at suffix/filler token,
++    `-inf` elsewhere) when the neural drafter writes full-vocab dense logits.
++
++    Dense drafters write all `K_NEURAL` leading columns for every batch row on
++    every step, so slots `step < K_NEURAL` that need one-hot logits (suffix
++    rows or dynamically trimmed `eff_k_neural <= step < K_NEURAL`) always sweep
++    the full vocab to clear the freshly written dense logits.
++
++    Trailing slots `step >= K_NEURAL` are never written by the neural drafter,
++    so `prev_suffix_tok_ptr` tracks their physical state (`-2` non-`-inf`
++    initial fill, `-1` uniform `-inf`, `>= 0` one-hot at `prev_tok`) and
++    performs O(1) scalar updates (0-2 writes) after the first clear.
++    """
++    flat = tl.program_id(0).to(tl.int64)
++    b = flat // W
++    step = flat % W
++    use_suffix = tl.load(used_suffix_ptr + b) != 0
++    if (not use_suffix) and (step < eff_k_neural):
++        return
++
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    row = draft_logits_row(req, row_mapping_ptr)
++    if row < 0:
++        return
++
++    slot_base = draft_logits_ptr + row * logits_stride_0 + step * logits_stride_1
++    tok = tl.load(out_drafts_ptr + b * out_stride + step)
++    valid_tok = (tok >= 0) & (tok < vocab_size)
++    next_state = tl.where(valid_tok, tok, -1)
++
++    if step >= K_NEURAL:
++        prev_ptr = prev_suffix_tok_ptr + row * W + step
++        prev_tok = tl.load(prev_ptr)
++        if prev_tok >= -1:
++            if valid_tok & (prev_tok == tok):
++                return
++            if (prev_tok >= 0) & (prev_tok < vocab_size):
++                tl.store(slot_base + prev_tok, -float("inf"))
++            if valid_tok:
++                tl.store(slot_base + tok, 0.0)
++            tl.store(prev_ptr, next_state)
++            return
++
++    for start in range(0, vocab_size, BLOCK_V):
++        offs = start + tl.arange(0, BLOCK_V)
++        mask = offs < vocab_size
++        vals = tl.where(offs == tok, 0.0, -float("inf"))
++        tl.store(slot_base + offs, vals, mask=mask)
++    if step >= K_NEURAL:
++        tl.store(prev_suffix_tok_ptr + row * W + step, next_state)
++
++
++class SuffixCascadeSpeculator(DraftModelSpeculator):
++    """Wraps a `DraftModelSpeculator` with a GPU `SuffixSpeculator`.
++
++    Subclasses `DraftModelSpeculator` without calling `super().__init__` so
++    `isinstance(speculator, DraftModelSpeculator)` checks in `GPUModelRunner`
++    pass transparently while every model/KV/CUDA-graph method delegates to the
++    wrapped `neural` speculator.
++    """
++
++    def __init__(
++        self,
++        vllm_config: VllmConfig,
++        device: torch.device,
++        req_states: RequestState,
++        neural: DraftModelSpeculator,
++        suffix: SuffixSpeculator,
++    ):
++        spec = vllm_config.speculative_config
++        assert spec is not None
++        self.vllm_config = vllm_config
++        self.speculative_config = spec
++        self.device = device
++        self.req_states = req_states
++        self.neural = neural
++        self.suffix = suffix
++
++        self.num_speculative_steps: int = spec.num_speculative_tokens
++        self.neural_steps: int = neural.num_speculative_steps
++        assert 1 <= self.neural_steps <= self.num_speculative_steps
++        self.max_num_reqs: int = vllm_config.scheduler_config.max_num_seqs
++        self.min_match: int = spec.suffix_cascade_min_match
++        self.min_valid: int = spec.suffix_cascade_min_valid
++        self.all_rows_hit = (
++            torch.empty((), dtype=torch.bool, device=device)
++            if spec.suffix_lookup_skip
++            else None
++        )
++
++        self.supports_mm_inputs = neural.supports_mm_inputs
++        self.num_query_per_req = neural.num_query_per_req
++        self.enable_adaptive_verification = bool(
++            getattr(neural, "enable_adaptive_verification", False)
++            and suffix.enable_adaptive_verification
++        )
++
++        # Output buffers at full target verification width W.
++        self.draft_tokens = torch.zeros(
++            (self.max_num_reqs, self.num_speculative_steps),
++            dtype=torch.int64,
++            device=device,
++        )
++        self.used_suffix = torch.zeros(
++            self.max_num_reqs, dtype=torch.int8, device=device
++        )
++        self.draft_token_confidence_probs = torch.zeros(
++            (self.max_num_reqs, self.num_speculative_steps),
++            dtype=torch.float32,
++            device=device,
++        )
++
++        # Attach draft_logits if already allocated (e.g. test stubs); real
++        # DraftModelSpeculators allocate it inside load_model().
++        self.draft_logits: DraftLogitsCache | None = None
++        self._prev_suffix_tok: torch.Tensor | None = None
++        self._attach_draft_logits()
++
++    def _attach_draft_logits(self) -> None:
++        self.draft_logits = self.neural.draft_logits
++        if self.draft_logits is None:
++            self._prev_suffix_tok = None
++            return
++        dtype, fill = self.neural.draft_logits_spec(self.neural.vllm_config)
++        if self.draft_logits.values.shape[1] < self.num_speculative_steps:
++            sharded = self.draft_logits.row_mapping is not None
++            wide_cache = DraftLogitsCache(
++                self.max_num_reqs,
++                self.num_speculative_steps,
++                self.neural.vocab_size,
++                dtype=dtype,
++                fill=fill,
++                device=self.device,
++                sharded=sharded,
++            )
++            self.neural.draft_logits = wide_cache
++            self.draft_logits = wide_cache
++        num_rows = self.draft_logits.values.shape[0]
++        # -1 means the slot is already uniform -inf (sparse caches); -2 means
++        # the slot holds non--inf values (dense 0.0-filled caches) and needs
++        # one O(V) clear before taking the O(1) one-hot update path.
++        init_state = -1 if fill == -float("inf") else -2
++        self._prev_suffix_tok = torch.full(
++            (num_rows, self.num_speculative_steps),
++            init_state,
++            dtype=torch.int64,
++            device=self.device,
++        )
++
++    def __getattr__(self, name: str) -> Any:
++        return getattr(self.neural, name)
++
++    @property
++    def pcp_manager(self) -> PCPManager | None:
++        return self.neural.pcp_manager
++
++    @pcp_manager.setter
++    def pcp_manager(self, value: PCPManager | None) -> None:
++        self.neural.pcp_manager = value
++
++    def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
++        self.suffix.add_request(req_index, new_req_data)
++        self.neural.add_request(req_index, new_req_data)
++
++    def on_requests_finished(self, finished_req_ids: Iterable[str]) -> None:
++        finished = list(finished_req_ids)
++        self.suffix.on_requests_finished(finished)
++        self.neural.on_requests_finished(finished)
++
++    def reset_state(self) -> None:
++        self.suffix.reset_state()
++        self.neural.reset_state()
++        # Note: _prev_suffix_tok mirrors the physical state of
++        # draft_logits.values, which reset_state() does not clear.
++
++    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
++        self.neural.init_cudagraph_manager(cudagraph_mode)
++
++    def capture(self) -> None:
++        self.neural.capture()
++
++    def load_model(self, target_model: torch.nn.Module) -> None:
++        # Allocate the wide W-column DraftLogitsCache once without toggling
++        # neural.use_draft_logits (which drafters like DSpark/MTP read during
++        # load_draft_model / load_model).
++        want_wide_logits = (
++            getattr(self.neural, "use_draft_logits", False)
++            and self.num_speculative_steps > self.neural_steps
++            and hasattr(self.neural, "_init_draft_logits")
++        )
++        if want_wide_logits:
++            orig_init = self.neural._init_draft_logits
++
++            def _init_wide_draft_logits(tm: torch.nn.Module) -> None:
++                self.neural.num_speculative_steps = self.num_speculative_steps
++                try:
++                    orig_init(tm)
++                finally:
++                    self.neural.num_speculative_steps = self.neural_steps
++
++            # type: ignore[method-assign]
++            self.neural._init_draft_logits = _init_wide_draft_logits
++        try:
++            self.neural.load_model(target_model)
++        finally:
++            if want_wide_logits:
++                self.neural.__dict__.pop("_init_draft_logits", None)
++        self.supports_mm_inputs = self.neural.supports_mm_inputs
++        self._attach_draft_logits()
++
++    def load_draft_model(
++        self, target_model: torch.nn.Module, target_attn_layer_names: set[str]
++    ) -> torch.nn.Module:
++        return self.neural.load_draft_model(target_model, target_attn_layer_names)
++
++    def free_unused_weights(self, target_model: torch.nn.Module) -> None:
++        self.neural.free_unused_weights(target_model)
++
++    def set_eplb_state(self, eplb_state: Any) -> None:
++        self.neural.set_eplb_state(eplb_state)
++
++    def supports_batch_sharded_draft_logits(self) -> bool:
++        return self.neural.supports_batch_sharded_draft_logits()
++
++    def set_attn(
++        self,
++        model_state: Any,
++        kv_cache_config: Any,
++        block_tables: Any,
++        target_input_buffers: Any,
++        target_attn_groups: list[list[AttentionGroup]],
++        kernel_block_sizes: list[int],
++    ) -> None:
++        self.neural.set_attn(
++            model_state,
++            kv_cache_config,
++            block_tables,
++            target_input_buffers,
++            target_attn_groups,
++            kernel_block_sizes,
++        )
++
++    def update_max_model_len(self, max_model_len: int) -> None:
++        self.neural.update_max_model_len(max_model_len)
++        self.suffix.max_model_len = max_model_len
++
++    def prepare_propose(
++        self,
++        input_batch: InputBatch,
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++        sampler: Sampler,
++    ) -> None:
++        self.neural.prepare_propose(input_batch, num_sampled, num_rejected, sampler)
++
++    def prepare_watermarking(
++        self,
++        watermarker: Any,
++        idx_mapping: torch.Tensor,
++    ) -> None:
++        self.neural.prepare_watermarking(watermarker, idx_mapping)
++
++    def shutdown(self) -> None:
++        self.neural.shutdown()
++
++    def _sync_draft_logits(
++        self,
++        num_reqs: int,
++        idx_mapping: torch.Tensor,
++        drafts: torch.Tensor,
++        eff_k_neural: int,
++    ) -> None:
++        assert self.draft_logits is not None
++        assert self._prev_suffix_tok is not None
++        vals = self.draft_logits.values
++        cand_sampler = getattr(self.neural, "candidate_sampler", None)
++        if cand_sampler is not None and hasattr(cand_sampler, "cached_candidate_ids"):
++            top_k = int(cand_sampler.top_k)
++            grid = (num_reqs * self.num_speculative_steps,)
++            _suffix_cascade_sparse_logits_kernel[grid](
++                vals,
++                vals.stride(0),
++                vals.stride(1),
++                vals.shape[2],
++                self.draft_logits.row_mapping,
++                idx_mapping,
++                self.used_suffix,
++                drafts,
++                drafts.stride(0),
++                self._prev_suffix_tok,
++                cand_sampler.cached_candidate_ids,
++                eff_k_neural,
++                HAS_SPARSE_CAND=True,
++                TOP_K=top_k,
++                BLOCK_K=max(1, triton.next_power_of_2(top_k)),
++                W=self.num_speculative_steps,
++                K_NEURAL=self.neural_steps,
++                num_warps=1,
++            )
++        else:
++            vocab_size = vals.shape[2]
++            grid = (num_reqs * self.num_speculative_steps,)
++            _suffix_cascade_dense_logits_kernel[grid](
++                vals,
++                vals.stride(0),
++                vals.stride(1),
++                vocab_size,
++                self.draft_logits.row_mapping,
++                idx_mapping,
++                self.used_suffix,
++                drafts,
++                drafts.stride(0),
++                self._prev_suffix_tok,
++                eff_k_neural,
++                W=self.num_speculative_steps,
++                K_NEURAL=self.neural_steps,
++                BLOCK_V=1024,
++                num_warps=4,
++            )
++
++    @torch.inference_mode()
++    def propose(
++        self,
++        input_batch: InputBatch,
++        attn_metadata: dict[str, Any],
++        slot_mappings: dict[str, torch.Tensor],
++        last_hidden_states: torch.Tensor,
++        aux_hidden_states: list[torch.Tensor] | None,
++        num_sampled: torch.Tensor,
++        num_rejected: torch.Tensor,
++        last_sampled: torch.Tensor,
++        next_prefill_tokens: torch.Tensor,
++        temperature: torch.Tensor,
++        seeds: torch.Tensor,
++        dp_sync_state: DPSyncState | None = None,
++        dummy_run: bool = False,
++        skip_attn_for_dummy_run: bool = False,
++        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
++        is_profile: bool = False,
++        num_speculative_tokens: int | None = None,
++    ) -> torch.Tensor:
++        num_reqs = input_batch.num_reqs
++        width = (
++            num_speculative_tokens
++            if num_speculative_tokens is not None
++            else self.num_speculative_steps
++        )
++        neural_tokens = min(width, self.neural_steps)
++        step_inputs = {
++            "input_batch": input_batch,
++            "attn_metadata": attn_metadata,
++            "slot_mappings": slot_mappings,
++            "last_hidden_states": last_hidden_states,
++            "aux_hidden_states": aux_hidden_states,
++            "num_sampled": num_sampled,
++            "num_rejected": num_rejected,
++            "last_sampled": last_sampled,
++            "next_prefill_tokens": next_prefill_tokens,
++            "temperature": temperature,
++            "seeds": seeds,
++            "dp_sync_state": dp_sync_state,
++            "dummy_run": dummy_run,
++            "skip_attn_for_dummy_run": skip_attn_for_dummy_run,
++            "mm_inputs": mm_inputs,
++            "is_profile": is_profile,
++        }
++        if dummy_run or width == 0:
++            self.neural.propose(**step_inputs, num_speculative_tokens=neural_tokens)
++            return self.draft_tokens[:num_reqs]
++
++        suffix_drafts = self.suffix.propose(**step_inputs, num_speculative_tokens=width)
++        min_valid = self.min_valid
++        if self.all_rows_hit is not None:
++            min_valid = max(min_valid, width)
++            _all_active_rows_hit_kernel[(1,)](
++                num_sampled,
++                self.suffix.num_valid,
++                self.suffix.match_len,
++                self.all_rows_hit,
++                B=num_reqs,
++                BLOCK=triton.next_power_of_2(num_reqs),
++                MIN_MATCH=self.min_match,
++                MIN_VALID=min_valid,
++                num_warps=1,
++            )
++            # Only Lookup-Skip reads a device flag. DFlash's zero-token path
++            # still prepares slots and stores the target's context KV.
++            if self.all_rows_hit.item():
++                neural_tokens = 0
++
++        neural_drafts = self.neural.propose(
++            **step_inputs, num_speculative_tokens=neural_tokens
++        )
++
++        neural_conf = getattr(self.neural, "draft_token_confidence_probs", None)
++        adaptive = self.enable_adaptive_verification and neural_conf is not None
++        est = getattr(self.neural, "acceptance_estimator", None)
++        neural_valid = (
++            getattr(est, "valid", None) if (adaptive and est is not None) else None
++        )
++        has_neural_valid = neural_valid is not None
++        eff_k_neural = min(neural_tokens, int(neural_drafts.shape[1]))
++        out = self.draft_tokens[:num_reqs]
++        w_po2 = max(1, triton.next_power_of_2(self.num_speculative_steps))
++        _suffix_cascade_merge_kernel[(num_reqs,)](
++            suffix_drafts,
++            suffix_drafts.stride(0),
++            self.suffix.num_valid,
++            self.suffix.match_len,
++            neural_drafts,
++            neural_drafts.stride(0),
++            last_sampled.view(-1),
++            input_batch.idx_mapping,
++            num_sampled,
++            out,
++            out.stride(0),
++            self.used_suffix,
++            self.suffix.draft_token_confidence_probs if adaptive else out,
++            neural_conf if adaptive else out,
++            self.draft_token_confidence_probs if adaptive else out,
++            self.suffix.last_bucket if adaptive else self.used_suffix,
++            neural_valid if has_neural_valid else self.used_suffix,
++            neural_valid.stride(0) if has_neural_valid else 0,
++            eff_k_neural,
++            min_match=self.min_match,
++            min_valid=min_valid,
++            W=self.num_speculative_steps,
++            K_NEURAL=self.neural_steps,
++            W_PO2=w_po2,
++            ADAPTIVE=adaptive,
++            HAS_NEURAL_VALID=has_neural_valid,
++            num_warps=2,
++        )
++
++        if self.draft_logits is not None:
++            self._sync_draft_logits(
++                num_reqs, input_batch.idx_mapping, out, eff_k_neural
++            )
++
++        return out
+diff --git a/vllm/v1/worker/gpu/spec_decode/suffix/config.py b/vllm/v1/worker/gpu/spec_decode/suffix/config.py
+index 5e6f016..70a830a 100644
+--- a/vllm/v1/worker/gpu/spec_decode/suffix/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/suffix/config.py
+@@ -22,6 +22,17 @@ class SuffixSpeculatorConfig(SpeculatorConfig):
+ 
+     @classmethod
+     def configure(cls, spec: "SpeculativeConfig") -> None:
++        if spec.model is not None and spec.model != cls.base_method:
++            method = spec.custom_method or spec.method or cls.base_method
++            raise ValueError(
++                f"speculative_config.model={spec.model!r} is not supported "
++                f"with method={method!r}, which does not load a draft model. "
++                "To cascade suffix decoding ahead of a draft model, set "
++                "`method` to the draft method (e.g. 'dflash', 'eagle3', "
++                "'mtp', or 'draft_model', or omit `method` for "
++                "auto-detection) together with `model` and "
++                "`suffix_cascade_min_match > 0`."
++            )
+         if spec.num_speculative_tokens is None:
+             # Every slot is verified (unless adaptive verification trims it),
+             # so a deep default costs throughput at high concurrency.
+diff --git a/vllm/v1/worker/gpu/spec_decode/suffix/speculator.py b/vllm/v1/worker/gpu/spec_decode/suffix/speculator.py
+index 90ab284..68198f6 100644
+--- a/vllm/v1/worker/gpu/spec_decode/suffix/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/suffix/speculator.py
+@@ -52,6 +52,7 @@ _BUCKET_SLOTS = 8
+ # Prompt tokens stored ahead of each response (longest hash key length - 1).
+ _PROMPT_CONTEXT = 3
+ _INGEST_BLOCK = 1024
++_LOCAL_TAIL_TOKENS = 32768
+ # Adaptive verification: acceptance is tracked per (draft source, match-length
+ # bucket, position). Match lengths 1-6 get their own bucket, then 7-10, 11-20
+ # and 21+. Counts are halved every _STATS_HALF_LIFE steps so the estimate
+@@ -70,16 +71,77 @@ def _bucket(hv, NUM_BUCKETS: tl.constexpr):
+     return ((hv >> 29) ^ hv) & (NUM_BUCKETS - 1)
+ 
+ 
++@triton.jit
++def _local_window(
++    seq_len, prompt_len_ptr, req, HEAD_KEEP: tl.constexpr, TAIL_CAPACITY: tl.constexpr
++):
++    if TAIL_CAPACITY:
++        head = tl.minimum(tl.load(prompt_len_ptr + req), HEAD_KEEP).to(tl.int64)
++        tail = tl.maximum(head, seq_len - TAIL_CAPACITY)
++        return head, tail, seq_len - (tail - head)
++    return tl.full((), 0, tl.int64), tl.full((), 0, tl.int64), seq_len
++
++
++@triton.jit
++def _local_offset(
++    pos, head, tail, HEAD_KEEP: tl.constexpr, TAIL_CAPACITY: tl.constexpr
++):
++    if TAIL_CAPACITY:
++        original_pos = pos + tail - head
++        return tl.where(pos < head, pos, HEAD_KEEP + original_pos % TAIL_CAPACITY)
++    return pos
++
++
++@triton.jit
++def _update_local_ring_kernel(
++    history_ptr,
++    history_stride,
++    ring_ptr,
++    ring_stride,
++    ring_len_ptr,
++    idx_mapping_ptr,
++    total_len_ptr,
++    prompt_len_ptr,
++    num_sampled_ptr,
++    HEAD_KEEP: tl.constexpr,
++    TAIL_CAPACITY: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    b = tl.program_id(0)
++    if tl.load(num_sampled_ptr + b) <= 0:
++        return
++    req = tl.load(idx_mapping_ptr + b).to(tl.int64)
++    end = tl.load(total_len_ptr + req).to(tl.int64)
++    prev = tl.minimum(tl.load(ring_len_ptr + req).to(tl.int64), end)
++    head, tail, _ = _local_window(end, prompt_len_ptr, req, HEAD_KEEP, TAIL_CAPACITY)
++
++    # Pack the uncopied head and tail contiguously for the update grid.
++    new_head = tl.maximum(head - prev, 0)
++    tail_begin = tl.maximum(tail, prev)
++    count = new_head + end - tail_begin
++    offset = tl.program_id(1).to(tl.int64) * BLOCK
++    if offset >= count:
++        return
++    j = offset + tl.arange(0, BLOCK)
++    pos = tl.where(j < new_head, prev + j, tail_begin + j - new_head)
++    dst = tl.where(j < new_head, pos, HEAD_KEEP + pos % TAIL_CAPACITY)
++    tok = tl.load(history_ptr + req * history_stride + pos, mask=j < count, other=0)
++    tl.store(ring_ptr + req * ring_stride + dst, tok, mask=j < count)
++
++
+ @triton.jit
+ def _suffix_local_scan_kernel(
+     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
+     token_ids_stride,
+     idx_mapping_ptr,  # *int32  [B]  batch_idx -> req_state_idx
+     total_len_ptr,  # *int32  [max_num_reqs]
++    prompt_len_ptr,
+     num_sampled_ptr,  # *int32  [B]
+     scratch_ptr,  # *int64  [B, scratch_stride]  (output)
+     scratch_stride,
+     Lp1,  # int64 packing radix (> any position)
++    HEAD_KEEP: tl.constexpr,
++    TAIL_CAPACITY: tl.constexpr,
+     MAX_DEPTH: tl.constexpr,
+     BLOCK: tl.constexpr,
+ ):
+@@ -92,26 +154,34 @@ def _suffix_local_scan_kernel(
+     b = tl.program_id(0).to(tl.int64)
+     blk = tl.program_id(1).to(tl.int64)
+     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
+-    seq_len = tl.load(total_len_ptr + req).to(tl.int64)
++    total_len = tl.load(total_len_ptr + req).to(tl.int64)
++    head, tail, seq_len = _local_window(
++        total_len, prompt_len_ptr, req, HEAD_KEEP, TAIL_CAPACITY
++    )
++    gap = tail > head
+     num_sampled = tl.load(num_sampled_ptr + b)
+     row = token_ids_ptr + req * token_ids_stride
+ 
+     scratch_off = b * scratch_stride + blk
+     # Blocks past the last candidate (an occurrence must leave a token).
+-    if blk * BLOCK >= seq_len:
++    if (blk * BLOCK >= seq_len) | (num_sampled <= 0):
+         tl.store(scratch_ptr + scratch_off, tl.zeros((), tl.int64))
+         return
+ 
+     pos = blk * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
+-    active = (pos >= 1) & (pos < seq_len) & (num_sampled > 0)
++    active = (pos >= 1) & (pos < seq_len) & (~gap | (pos != head))
++    query_start = tl.where(gap, head, 0)
++    src_start = tl.where(gap & (pos > head), head, 0)
+     match_len = tl.zeros([BLOCK], dtype=tl.int64)
+     for t in range(MAX_DEPTH):
+         # Request token t back from its end (newest first).
+         tail_pos = seq_len - 1 - t
+-        tail_tok = tl.load(row + tail_pos, mask=tail_pos >= 0, other=-2)
++        query_idx = _local_offset(tail_pos, head, tail, HEAD_KEEP, TAIL_CAPACITY)
++        tail_tok = tl.load(row + query_idx, mask=tail_pos >= query_start, other=-2)
+         src_pos = pos - 1 - t
+-        ok = active & (src_pos >= 0) & (tail_pos >= 0)
+-        tok = tl.load(row + src_pos, mask=ok, other=-1)
++        ok = active & (src_pos >= src_start) & (tail_pos >= query_start)
++        src_idx = _local_offset(src_pos, head, tail, HEAD_KEEP, TAIL_CAPACITY)
++        tok = tl.load(row + src_idx, mask=ok, other=-1)
+         active = ok & (tok == tail_tok)
+         match_len += active.to(tl.int64)
+ 
+@@ -255,6 +325,10 @@ def _corpus_draft(
+ def _suffix_finalize_kernel(
+     token_ids_ptr,  # *int32  [max_num_reqs, token_ids_stride]
+     token_ids_stride,
++    history_ptr,
++    history_stride,
++    prompt_len_ptr,
++    ring_len_ptr,
+     idx_mapping_ptr,  # *int32  [B]
+     total_len_ptr,  # *int32  [max_num_reqs]
+     num_sampled_ptr,  # *int32  [B]
+@@ -268,10 +342,13 @@ def _suffix_finalize_kernel(
+     table_ptr,  # *int64  [2, NUM_BUCKETS, SLOTS]
+     drafts_ptr,  # *int64  [B, K]  (output)
+     num_valid_ptr,  # *int32  [B]  (output)
++    match_len_ptr,  # *int32  [B]  (output)
+     stats_ptr,  # *int64  [2 * _NUM_LEN_BUCKETS, K, 2]  (accepted, observed)
+     last_bucket_ptr,  # *int32  [max_num_reqs]  (output)
+     last_valid_ptr,  # *int32  [max_num_reqs]  (output)
+     conf_ptr,  # *fp32  [B, K]  (output)
++    HEAD_KEEP: tl.constexpr,
++    TAIL_CAPACITY: tl.constexpr,
+     HAS_CORPUS: tl.constexpr,
+     ADAPTIVE: tl.constexpr,
+     HASH_MUL: tl.constexpr,
+@@ -285,10 +362,16 @@ def _suffix_finalize_kernel(
+ ):
+     b = tl.program_id(0).to(tl.int64)
+     req = tl.load(idx_mapping_ptr + b).to(tl.int64)
+-    seq_len = tl.load(total_len_ptr + req).to(tl.int64)
++    total_len = tl.load(total_len_ptr + req).to(tl.int64)
++    head, tail, seq_len = _local_window(
++        total_len, prompt_len_ptr, req, HEAD_KEEP, TAIL_CAPACITY
++    )
+     num_sampled = tl.load(num_sampled_ptr + b)
+     last_tok = tl.load(last_sampled_ptr + req)
+     row = token_ids_ptr + req * token_ids_stride
++    if TAIL_CAPACITY:
++        # The update grid has finished reading the previous ring length.
++        tl.store(ring_len_ptr + req, total_len.to(tl.int32), mask=num_sampled > 0)
+ 
+     # Best match in the request's own history.
+     nb = tl.arange(0, NB_PO2).to(tl.int64)
+@@ -302,13 +385,16 @@ def _suffix_finalize_kernel(
+     k_iota = tl.arange(0, K_PO2).to(tl.int64)
+     k_mask = k_iota < K
+     idx = l_pos + k_iota
+-    draft_ok = k_mask & (idx < seq_len) & (l_len > 0)
+-    draft = tl.load(row + idx, mask=draft_ok, other=0).to(tl.int64)
++    # A head continuation stops at the gap left by evicted tokens.
++    end = tl.where((tail > head) & (l_pos < head), head, seq_len)
++    draft_ok = k_mask & (idx < end) & (l_len > 0)
++    physical = _local_offset(idx, head, tail, HEAD_KEEP, TAIL_CAPACITY)
++    draft = tl.load(row + physical, mask=draft_ok, other=0).to(tl.int64)
+ 
+     if HAS_CORPUS:
+         g_len, g_draft, g_n = _corpus_draft(
+-            row,
+-            seq_len,
++            history_ptr + req * history_stride,
++            total_len,
+             table_ptr,
+             corpus_ptr,
+             corpus_len,
+@@ -337,6 +423,10 @@ def _suffix_finalize_kernel(
+     out = tl.where(draft_ok, draft, last_tok)
+     tl.store(drafts_ptr + b * K + k_iota, out, mask=k_mask)
+     tl.store(num_valid_ptr + b, num_valid)
++    tl.store(
++        match_len_ptr + b,
++        tl.where(num_sampled > 0, match_len, 0).to(tl.int32),
++    )
+ 
+     if ADAPTIVE:
+         # Per-position confidence for adaptive verification: the observed
+@@ -526,6 +616,19 @@ class SuffixSpeculator(BaseSpeculator):
+             self.block_l = 128
+         else:
+             self.block_l = max(16, triton.next_power_of_2(max(L, 1)))
++        self.head_keep = min(spec.suffix_head_keep, L)
++        self.tail_capacity = 0
++        self.local_ring: torch.Tensor | None = None
++        self.local_ring_len: torch.Tensor | None = None
++        if spec.suffix_cascade_min_match and self.head_keep + _LOCAL_TAIL_TOKENS < L:
++            self.tail_capacity = _LOCAL_TAIL_TOKENS
++            L = self.head_keep + self.tail_capacity
++            self.local_ring = torch.empty(
++                (self.max_num_reqs, L), dtype=torch.int32, device=device
++            )
++            self.local_ring_len = torch.zeros(
++                self.max_num_reqs, dtype=torch.int32, device=device
++            )
+         self.n_blocks = triton.cdiv(L, self.block_l)
+         self.scratch = torch.zeros(
+             (self.max_num_reqs, self.n_blocks), dtype=torch.int64, device=device
+@@ -576,6 +679,10 @@ class SuffixSpeculator(BaseSpeculator):
+         self.num_valid = torch.zeros(
+             self.max_num_reqs, dtype=torch.int32, device=device
+         )
++        # Longest matched suffix length (in tokens) per batch row.
++        self.match_len = torch.zeros(
++            self.max_num_reqs, dtype=torch.int32, device=device
++        )
+ 
+         # Adaptive verification (optional): per-slot confidences from
+         # acceptance statistics learned online.
+@@ -602,7 +709,7 @@ class SuffixSpeculator(BaseSpeculator):
+         self.new_slots: list[int] = []
+ 
+     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+-        if self.enable_adaptive_verification:
++        if self.enable_adaptive_verification or self.local_ring is not None:
+             self.new_slots.append(req_index)
+ 
+     def reset_state(self) -> None:
+@@ -617,6 +724,8 @@ class SuffixSpeculator(BaseSpeculator):
+         self.last_valid.zero_()
+         self.num_steps = 0
+         self.new_slots.clear()
++        if self.local_ring_len is not None:
++            self.local_ring_len.zero_()
+ 
+     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+         del cudagraph_mode
+@@ -704,16 +813,40 @@ class SuffixSpeculator(BaseSpeculator):
+         if dummy_run:
+             return self.drafts[:num_reqs]
+ 
+-        token_ids = self.req_states.all_token_ids.gpu
++        history = self.req_states.all_token_ids.gpu
++        token_ids = history
+         total_len = self.req_states.total_len.gpu
+         idx_mapping = input_batch.idx_mapping
++        prompt_len = None
++        if self.new_slots:
++            slots = async_tensor_h2d(self.new_slots, self.device, torch.int64)
++            if self.enable_adaptive_verification:
++                self.last_bucket.index_fill_(0, slots, -1)
++            if self.local_ring_len is not None:
++                self.local_ring_len.index_fill_(0, slots, 0)
++            self.new_slots.clear()
++        if self.local_ring is not None:
++            assert self.local_ring_len is not None
++            token_ids = self.local_ring
++            prompt_len = self.req_states.prompt_len.gpu
++            _update_local_ring_kernel[(num_reqs, self.n_blocks)](
++                history,
++                history.stride(0),
++                token_ids,
++                token_ids.stride(0),
++                self.local_ring_len,
++                idx_mapping,
++                total_len,
++                prompt_len,
++                num_sampled,
++                HEAD_KEEP=self.head_keep,
++                TAIL_CAPACITY=self.tail_capacity,
++                BLOCK=self.block_l,
++                num_warps=4,
++            )
+         k_po2 = max(1, triton.next_power_of_2(self.num_speculative_steps))
+ 
+         if self.enable_adaptive_verification:
+-            if self.new_slots:
+-                slots = async_tensor_h2d(self.new_slots, self.device, torch.int64)
+-                self.last_bucket.index_fill_(0, slots, -1)
+-                self.new_slots.clear()
+             _suffix_observe_kernel[(num_reqs,)](
+                 idx_mapping,
+                 num_sampled,
+@@ -734,10 +867,13 @@ class SuffixSpeculator(BaseSpeculator):
+             token_ids.stride(0),
+             idx_mapping,
+             total_len,
++            prompt_len,
+             num_sampled,
+             self.scratch,
+             self.scratch.stride(0),
+             self.max_model_len + 1,
++            HEAD_KEEP=self.head_keep,
++            TAIL_CAPACITY=self.tail_capacity,
+             MAX_DEPTH=self.max_depth,
+             BLOCK=self.block_l,
+             num_warps=4,
+@@ -745,6 +881,10 @@ class SuffixSpeculator(BaseSpeculator):
+         _suffix_finalize_kernel[(num_reqs,)](
+             token_ids,
+             token_ids.stride(0),
++            history,
++            history.stride(0),
++            prompt_len,
++            self.local_ring_len,
+             idx_mapping,
+             total_len,
+             num_sampled,
+@@ -758,10 +898,13 @@ class SuffixSpeculator(BaseSpeculator):
+             self.table,
+             self.drafts,
+             self.num_valid,
++            self.match_len,
+             self.accept_stats,
+             self.last_bucket,
+             self.last_valid,
+             self.draft_token_confidence_probs,
++            HEAD_KEEP=self.head_keep,
++            TAIL_CAPACITY=self.tail_capacity,
+             HAS_CORPUS=self.has_corpus,
+             ADAPTIVE=self.enable_adaptive_verification,
+             HASH_MUL=_HASH_MUL,

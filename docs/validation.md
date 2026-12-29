@@ -197,6 +197,23 @@ docker run --rm --network none -e NVIDIA_VISIBLE_DEVICES=void \
 The tokenizer mount lets the prompt token cache and reasoning parser tests
 compare against the installed Muse tokenizer. Without it they are skipped.
 
+## Check the GPU suffix cascade
+
+Run under a GPU queue grant with the candidate image tag in `IMAGE`.
+
+```bash
+docker run --rm --gpus all --network none \
+  -v "$PWD:/repo:ro" -w /repo --entrypoint python3 "$IMAGE" \
+  -B -m pytest -p no:cacheprovider -v tests/test_suffix_cascade.py \
+  tests/test_dflash2_two_stage_head.py tests/test_spec_sampler_xqa_warmup.py
+```
+
+The cascade tests cover head retention after rollover, request-slot reuse,
+exact probability cache updates, and context KV writes across a skipped
+neural query pass. For serving comparisons, match the workload and launch
+settings across `SUFFIX_CASCADE=0`, `1`, and `skip`. Use the serial quality
+gate above and include repetitive edits and non-repetitive decode.
+
 ## Check host KV offload
 
 Use the Issue #26 candidate image with `IMAGE=muse-glimmer-1.5-30b-nvfp4-rtx5090:issue-26`.

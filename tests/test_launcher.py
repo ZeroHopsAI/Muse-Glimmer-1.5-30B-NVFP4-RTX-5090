@@ -142,6 +142,72 @@ class LauncherTests(unittest.TestCase):
             self.assertIn(("-e", f"{flag}={value}"), zip(args, args[1:]))
         self.launch(fail="DFLASH_TWO_STAGE_HEAD must be 0 or 1", DFLASH_TWO_STAGE_HEAD="yes")
 
+    def test_suffix_cascade_disabled_preserves_dflash_and_offload(self):
+        opts = dict(DFLASH_TREE="1", DFLASH_TWO_STAGE_HEAD="1", KV_OFFLOAD_GIB="8")
+        # Docker names and client PID labels vary between launcher processes.
+        def stable(args):
+            return [arg for arg in args if not arg.startswith(
+                ("muse-glimmer-1.5-8032-", "muse-glimmer.client-pid=")
+            )]
+
+        self.assertEqual(stable(self.launch(**opts)), stable(self.launch(
+            SUFFIX_CASCADE="0", SUFFIX_CASCADE_TOKENS="64", SUFFIX_HEAD_KEEP="0", **opts,
+        )))
+        args = self.launch(SUFFIX_CASCADE="0")
+        spec = json.loads(args[args.index("--speculative-config") + 1])
+        self.assertEqual(spec["num_speculative_tokens"], 15)
+        self.assertFalse(any(key.startswith("suffix_") for key in spec))
+        self.assertFalse(any("SUFFIX_" in arg for arg in args))
+
+    def test_suffix_cascade_wide_and_skip(self):
+        for mode, overrides, width, neural, head in (
+            ("1", {}, 32, 15, 8192),
+            ("1", dict(SUFFIX_CASCADE_TOKENS="64", SUFFIX_HEAD_KEEP="0",
+                       DFLASH_TOKENS="9"), 64, 9, 0),
+            ("1", dict(SUFFIX_CASCADE_TOKENS="15"), 15, 15, 8192),
+            ("skip", {}, 15, 15, 8192),
+            ("skip", dict(SUFFIX_CASCADE_TOKENS="15", SUFFIX_HEAD_KEEP="16384"),
+             15, 15, 16384),
+        ):
+            with self.subTest(mode=mode, **overrides):
+                args = self.launch(SUFFIX_CASCADE=mode, **overrides)
+                self.assertIn("VLLM_MUSE_DFLASH_TWO_STAGE_HEAD=1", args)
+                spec = json.loads(args[args.index("--speculative-config") + 1])
+                self.assertEqual(spec["num_speculative_tokens"], width)
+                self.assertEqual(spec["suffix_cascade_neural_tokens"], neural)
+                self.assertEqual(spec["suffix_head_keep"], head)
+                self.assertEqual(spec["suffix_cascade_min_match"], 6)
+                self.assertEqual(spec.get("suffix_lookup_skip", False), mode == "skip")
+                if mode == "skip":
+                    self.assertEqual(spec["suffix_cascade_min_valid"], 15)
+                    self.assertNotIn("num_speculative_tokens_per_batch_size", spec)
+                else:
+                    self.assertEqual(
+                        spec["num_speculative_tokens_per_batch_size"],
+                        [[1, 2, width], [3, 8, 15]],
+                    )
+
+    def test_suffix_cascade_rejects_invalid_values(self):
+        for name, values in (
+            ("SUFFIX_CASCADE", ("yes", "2")),
+            ("SUFFIX_CASCADE_TOKENS", ("14", "65", "15.0", "bogus")),
+            ("SUFFIX_HEAD_KEEP", ("-1", "1.5", "bogus")),
+        ):
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    self.launch(fail=f"{name} must be", **{name: value})
+        for mode in ("1", "skip"):
+            self.launch(fail="conflicts with DFLASH_TREE=1", SUFFIX_CASCADE=mode,
+                        DFLASH_TREE="1")
+            for name in ("DFLASH", "DFLASH_TOKENS"):
+                self.launch(fail="requires DFlash-2", SUFFIX_CASCADE=mode, **{name: "0"})
+        self.launch(fail="requires 1 to 15 DFLASH_TOKENS",
+                    SUFFIX_CASCADE="1", DFLASH_TOKENS="16")
+        self.launch(fail="requires SUFFIX_CASCADE_TOKENS and DFLASH_TOKENS to be 15",
+                    SUFFIX_CASCADE="skip", SUFFIX_CASCADE_TOKENS="32")
+        self.launch(fail="requires SUFFIX_CASCADE_TOKENS and DFLASH_TOKENS to be 15",
+                    SUFFIX_CASCADE="skip", DFLASH_TOKENS="14")
+
     def test_vit_cudagraph_opt_in(self):
         flag = "--compilation-config"
         for options in ({}, {"VIT_CUDAGRAPH": "0"}, {"VIT_CUDAGRAPH": "1", "TEXT_ONLY": "1"}):

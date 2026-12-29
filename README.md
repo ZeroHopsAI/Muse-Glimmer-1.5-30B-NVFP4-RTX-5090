@@ -137,6 +137,20 @@ Set `vllm_xargs.glp_alpha` per request (`steering_scale` also works) while steer
 enabled. Alpha `0.0` is a no-op. The effective alpha salts the KV prefix cache so requests
 at different strengths can share a batch. GLP uses an isolated compile cache.
 
+### Optional GPU suffix cascade
+
+On an image built with the cascade patch, set `SUFFIX_CASCADE=1` for repeated
+edits. It verifies up to `SUFFIX_CASCADE_TOKENS` drafts (default 32, range
+15–64) for batches of one or two requests, and 15 for larger batches.
+DFlash-2 still supplies up to 15 neural drafts.
+
+Set `SUFFIX_CASCADE=skip` to keep the draft width at 15. When every decoding
+request has a full suffix match, the mode reads one GPU flag and skips the
+neural draft forward. It still writes the draft context KV.
+`SUFFIX_HEAD_KEEP` pins up to 8,192 prompt tokens by default ahead of a
+32,768-token rolling tail. Both modes require DFlash-2 chain drafting.
+`SUFFIX_CASCADE=0` is the default.
+
 ## Benchmarks
 
 Paired v5/v6 serving A/B on one RTX 5090. Each arm ran three fresh boots with three

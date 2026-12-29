@@ -137,3 +137,18 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/v1/kv_offload/cpu/spec.py" \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/sample/prompt_logprob.py"; \
     rm /tmp/patch_kv_offload_and_prompt_logprob.patch
+
+COPY patch_suffix_cascade.patch /tmp/
+RUN set -eux; \
+    SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_suffix_cascade.patch; \
+    python3 -m py_compile \
+      "${SITE_PACKAGES}/vllm/config/speculative.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/model_runner.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/__init__.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/dflash/config.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/suffix/cascade.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/suffix/config.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/suffix/speculator.py"; \
+    rm /tmp/patch_suffix_cascade.patch

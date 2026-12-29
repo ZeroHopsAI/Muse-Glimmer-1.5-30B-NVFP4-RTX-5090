@@ -24,7 +24,11 @@ SM120_FUSIONS="${SM120_FUSIONS:-1}"
 VIT_CUDAGRAPH="${VIT_CUDAGRAPH:-0}"
 VIT_CUDAGRAPH_MAX_TOKENS="${VIT_CUDAGRAPH_MAX_TOKENS:-}"
 DFLASH_TREE="${DFLASH_TREE:-0}"
+DFLASH_TOKENS="${DFLASH_TOKENS:-15}"
 DFLASH_TWO_STAGE_HEAD="${DFLASH_TWO_STAGE_HEAD:-1}"
+SUFFIX_CASCADE="${SUFFIX_CASCADE:-0}"
+SUFFIX_CASCADE_TOKENS="${SUFFIX_CASCADE_TOKENS:-}"
+SUFFIX_HEAD_KEEP="${SUFFIX_HEAD_KEEP:-8192}"
 NVFP4_MLP_BACKEND="${NVFP4_MLP_BACKEND:-auto}"
 NVFP4_W4A16_BACKEND="${NVFP4_W4A16_BACKEND:-auto}"
 GLP_VECTOR="${GLP_VECTOR:-}"
@@ -71,7 +75,23 @@ if [[ -n "$VIT_CUDAGRAPH_MAX_TOKENS" ]]; then
     || die "VIT_CUDAGRAPH_MAX_TOKENS must be an integer of at least 64 without leading zeros"
 fi
 [[ "$DFLASH_TREE" =~ ^[01]$ ]] || die "DFLASH_TREE must be 0 or 1"
+[[ "$DFLASH_TOKENS" =~ ^(0|[1-9][0-9]*)$ ]] || die "DFLASH_TOKENS must be a non-negative decimal integer without leading zeros"
 [[ "$DFLASH_TWO_STAGE_HEAD" =~ ^[01]$ ]] || die "DFLASH_TWO_STAGE_HEAD must be 0 or 1"
+[[ "$SUFFIX_CASCADE" =~ ^(0|1|skip)$ ]] || die "SUFFIX_CASCADE must be 0, 1, or skip"
+if [[ -n "$SUFFIX_CASCADE_TOKENS" ]]; then
+  [[ "$SUFFIX_CASCADE_TOKENS" =~ ^(1[5-9]|[2-5][0-9]|6[0-4])$ ]] \
+    || die "SUFFIX_CASCADE_TOKENS must be an integer from 15 to 64"
+fi
+[[ "$SUFFIX_HEAD_KEEP" =~ ^(0|[1-9][0-9]*)$ ]] || die "SUFFIX_HEAD_KEEP must be a non-negative integer without leading zeros"
+if [[ "$SUFFIX_CASCADE" != 0 ]]; then
+  [[ "${DFLASH:-1}" != 0 && "$DFLASH_TOKENS" != 0 ]] || die "SUFFIX_CASCADE requires DFlash-2"
+  [[ "$DFLASH_TREE" == 0 ]] || die "SUFFIX_CASCADE conflicts with DFLASH_TREE=1"
+  [[ "$DFLASH_TOKENS" =~ ^([1-9]|1[0-5])$ ]] || die "SUFFIX_CASCADE requires 1 to 15 DFLASH_TOKENS"
+fi
+if [[ "$SUFFIX_CASCADE" == skip ]]; then
+  [[ "$DFLASH_TOKENS" == 15 && "${SUFFIX_CASCADE_TOKENS:-15}" == 15 ]] \
+    || die "SUFFIX_CASCADE=skip requires SUFFIX_CASCADE_TOKENS and DFLASH_TOKENS to be 15"
+fi
 [[ "$NVFP4_MLP_BACKEND" =~ ^(auto|flashinfer_cutlass|flashinfer_b12x)$ ]] || die "NVFP4_MLP_BACKEND must be auto, flashinfer_cutlass or flashinfer_b12x"
 [[ "$NVFP4_W4A16_BACKEND" =~ ^(auto|marlin|humming)$ ]] || die "NVFP4_W4A16_BACKEND must be auto, marlin or humming"
 [[ "$GLP_STEERING" =~ ^[01]$ ]] || die "GLP_STEERING must be 0 or 1"
@@ -241,25 +261,33 @@ elif [[ "$SM120_FUSIONS" == "0" ]]; then
   DOCKER_ENV+=(-e VLLM_CACHE_ROOT=/root/.cache/vllm-nofuse)
 fi
 
-DFLASH_TOKENS="${DFLASH_TOKENS:-15}"
 DFLASH_SAMPLE_METHOD="${DFLASH_SAMPLE_METHOD:-probabilistic}"
 DFLASH_TEMP_SCALE="${DFLASH_TEMP_SCALE:-1.0}"
-[[ "$DFLASH_TOKENS" =~ ^(0|[1-9][0-9]*)$ ]] || die "DFLASH_TOKENS must be a non-negative decimal integer without leading zeros"
 if [[ "$DFLASH_TOKENS" != 0 ]]; then
-  DFLASH_TREE_CONFIG=""
+  SPEC_CONFIG_EXTRA=""
+  SPEC_TOKENS="$DFLASH_TOKENS"
   if [[ "$DFLASH_TREE" == 1 ]]; then
     [[ "$DFLASH_TOKENS" =~ ^([1-9]|1[0-5])$ ]] || die "DFLASH_TREE requires 1 to 15 draft tokens"
     DFLASH_REJECTION_METHOD="${DFLASH_REJECTION_METHOD:-standard}"
     [[ "$DFLASH_REJECTION_METHOD" == standard ]] || die "DFLASH_TREE requires DFLASH_REJECTION_METHOD=standard"
-    DFLASH_TREE_CONFIG=',"dflash2_selector":"tree"'
+    SPEC_CONFIG_EXTRA=',"dflash2_selector":"tree"'
   else
     DFLASH_REJECTION_METHOD="${DFLASH_REJECTION_METHOD:-block}"
+  fi
+  if [[ "$SUFFIX_CASCADE" != 0 ]]; then
+    SPEC_CONFIG_EXTRA=",\"suffix_cascade_min_match\":6,\"suffix_cascade_neural_tokens\":$DFLASH_TOKENS,\"suffix_head_keep\":$SUFFIX_HEAD_KEEP"
+    if [[ "$SUFFIX_CASCADE" == skip ]]; then
+      SPEC_CONFIG_EXTRA+=',"suffix_lookup_skip":true,"suffix_cascade_min_valid":15'
+    else
+      SPEC_TOKENS="${SUFFIX_CASCADE_TOKENS:-32}"
+      SPEC_CONFIG_EXTRA+=",\"num_speculative_tokens_per_batch_size\":[[1,2,$SPEC_TOKENS],[3,8,15]]"
+    fi
   fi
   [[ -f "$DRAFT_DIR/.installed-revision" && "$(cat "$DRAFT_DIR/.installed-revision")" == "$DRAFT_REVISION" ]] \
     || die "Run $SCRIPT_DIR/install.sh first (missing drafter $DRAFT_REPO@$DRAFT_REVISION)"
   DOCKER_VOLUMES+=(-v "$DRAFT_DIR:/models/Muse-Glimmer-1.5-30B-NVFP4-assistant:ro")
   ARGS+=(
-    --speculative-config "{\"method\":\"dflash\",\"model\":\"/models/Muse-Glimmer-1.5-30B-NVFP4-assistant\",\"num_speculative_tokens\":$DFLASH_TOKENS,\"draft_sample_method\":\"$DFLASH_SAMPLE_METHOD\",\"draft_temperature_scale\":$DFLASH_TEMP_SCALE,\"rejection_sample_method\":\"$DFLASH_REJECTION_METHOD\"$DFLASH_TREE_CONFIG}"
+    --speculative-config "{\"method\":\"dflash\",\"model\":\"/models/Muse-Glimmer-1.5-30B-NVFP4-assistant\",\"num_speculative_tokens\":$SPEC_TOKENS,\"draft_sample_method\":\"$DFLASH_SAMPLE_METHOD\",\"draft_temperature_scale\":$DFLASH_TEMP_SCALE,\"rejection_sample_method\":\"$DFLASH_REJECTION_METHOD\"$SPEC_CONFIG_EXTRA}"
     --per-request-spec-decode-metrics summary
   )
 fi
