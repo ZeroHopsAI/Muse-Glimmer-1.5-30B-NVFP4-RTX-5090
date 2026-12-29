@@ -1,6 +1,6 @@
 ARG BASE_IMAGE=vllm/vllm-openai@sha256:c99338b3803c0e18f6f7d46994a286a14585694f00c35e424049df3219ae1964
 FROM ${BASE_IMAGE}
-COPY patch_vllm_startup.patch patch_muse_decode_kernels.patch patch_dflash_prefix_reuse.patch /tmp/
+COPY patch_vllm_startup.patch patch_muse_decode_kernels.patch patch_dflash_prefix_reuse.patch patch_dflash_prefill_skip.patch /tmp/
 COPY patch_nvfp4_kv_page.py /tmp/patch_nvfp4_kv_page.py
 COPY patch_muse_api.py /tmp/patch_muse_api.py
 COPY patch_xqa_splits.py /tmp/patch_xqa_splits.py
@@ -24,6 +24,7 @@ RUN set -eux; \
     patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_vllm_startup.patch; \
     patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_muse_decode_kernels.patch; \
     patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_dflash_prefix_reuse.patch; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_dflash_prefill_skip.patch; \
     python3 -I /tmp/patch_nvfp4_kv_page.py; \
     python3 -I /tmp/patch_muse_api.py; \
     python3 -I /tmp/patch_xqa_splits.py; \
@@ -47,6 +48,10 @@ RUN set -eux; \
     mv /tmp/sm120_swa_splitkv.py "${SITE_PACKAGES}/vllm/v1/attention/ops/"; \
     python3 -I /tmp/patch_sm120_swa.py; \
     python3 -m py_compile \
+      "${SITE_PACKAGES}/vllm/v1/core/sched/output.py" \
+      "${SITE_PACKAGES}/vllm/v1/core/sched/scheduler.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/input_batch.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py" \
       "${SITE_PACKAGES}/vllm/utils/flashinfer.py" \
       "${SITE_PACKAGES}/vllm/v1/kv_cache_interface.py" \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/warmup.py" \
