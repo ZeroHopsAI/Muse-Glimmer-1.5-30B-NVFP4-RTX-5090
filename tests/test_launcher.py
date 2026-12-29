@@ -87,6 +87,25 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(spec["num_speculative_tokens"], 15)
         self.assertEqual(spec["rejection_sample_method"], "block")
         self.assertEqual(spec["draft_sample_method"], "probabilistic")
+        self.assertNotIn("dflash2_selector", spec)
+
+    def test_dflash_tree(self):
+        baseline = self.launch()
+        disabled = self.launch(DFLASH_TREE="0")
+        original_config = baseline[baseline.index("--speculative-config") + 1]
+        self.assertEqual(disabled[disabled.index("--speculative-config") + 1], original_config)
+
+        args = self.launch(DFLASH_TREE="1")
+        spec = json.loads(args[args.index("--speculative-config") + 1])
+        expected = json.loads(original_config)
+        expected.update(dflash2_selector="tree", rejection_sample_method="standard")
+        self.assertEqual(spec, expected)
+
+        self.assertNotIn("--speculative-config", self.launch(DFLASH_TREE="1", DFLASH_TOKENS="0"))
+        self.launch(fail="DFLASH_TREE must be 0 or 1", DFLASH_TREE="yes")
+        self.launch(fail="DFLASH_TREE requires 1 to 15 draft tokens", DFLASH_TREE="1", DFLASH_TOKENS="16")
+        self.launch(fail="DFLASH_TREE requires DFLASH_REJECTION_METHOD=standard",
+                    DFLASH_TREE="1", DFLASH_REJECTION_METHOD="block")
 
     def test_dflash_two_stage_head(self):
         flag = "VLLM_MUSE_DFLASH_TWO_STAGE_HEAD"

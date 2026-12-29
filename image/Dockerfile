@@ -12,7 +12,7 @@ COPY muse_scheduler.py /tmp/muse_scheduler.py
 COPY patch_muse_token_cache.py /tmp/patch_muse_token_cache.py
 COPY muse_token_cache.py /tmp/muse_token_cache.py
 COPY patch_nvfp4_split_kv.py /tmp/patch_nvfp4_split_kv.py
-COPY patch_sm120_swa.py sm120_swa_splitkv.py /tmp/
+COPY patch_sm120_swa.py sm120_swa_splitkv.py patch_dflash2_tree.patch /tmp/
 COPY LICENSE-Apache-2.0 /usr/local/share/licenses/muse-swa/LICENSE
 COPY sm120_nvfp4_prefill.cu /tmp/sm120_nvfp4_prefill.cu
 COPY muse_sm120_nvfp4_prefill.py /tmp/muse_sm120_nvfp4_prefill.py
@@ -57,6 +57,7 @@ RUN set -eux; \
     python3 -I /tmp/patch_sm120_nvfp4_prefill.py; \
     mv /tmp/sm120_swa_splitkv.py "${SITE_PACKAGES}/vllm/v1/attention/ops/"; \
     python3 -I /tmp/patch_sm120_swa.py; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_dflash2_tree.patch; \
     python3 -m py_compile \
       "${SITE_PACKAGES}/vllm/v1/core/sched/output.py" \
       "${SITE_PACKAGES}/vllm/v1/core/sched/scheduler.py" \
@@ -75,6 +76,9 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/model_executor/models/qwen3_dflash2.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/muse_dflash2_head.py" \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/dflash2/tree_builder.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/dflash2/tree_commit.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/tree_rejection_sampler.py" \
       "${SITE_PACKAGES}/vllm/models/common/ops/draft_context_kv.py" \
       "${SITE_PACKAGES}/vllm/v1/core/single_type_kv_cache_manager.py" \
       "${SITE_PACKAGES}/vllm/v1/core/kv_cache_planning.py" \

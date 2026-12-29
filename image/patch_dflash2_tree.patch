@@ -1,0 +1,2723 @@
+SPDX-License-Identifier: Apache-2.0
+
+Backport of vLLM PRs #78331 and #71940 with SM120 NVFP4 XQA integration.
+
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index 58a6d75..f63db1c 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -140,6 +140,11 @@ _METHOD_SPECIFIC_OPTIONS = (
+     "target_lm_head_quantization",
+     "index_share_for_mtp_iteration",
+     "xpress_topc",
++    "dflash2_selector",
++    "dflash2_tau",
++    "dflash2_beta0",
++    "dflash2_beta_deep",
++    "dflash2_gamma",
+     "speculator_options",
+ )
+ 
+@@ -752,6 +757,30 @@ class SpeculativeConfig:
+     vocabulary. Takes precedence over `xpress_topc` in the draft
+     checkpoint's config, which is used when this is unset."""
+ 
++    dflash2_selector: Literal["chain", "tree"] | None = None
++    """DFlash-2 candidate selector mode. Unset or `'chain'` preserves the
++    default linear chain walk; `'tree'` enables calibrated best-first draft
++    trees on attention backends that support target tree verification."""
++
++    dflash2_tau: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
++    """Softmax calibration temperature for DFlash-2 tree drafting. Defaults
++    to `1.5` when `dflash2_selector='tree'`."""
++
++    dflash2_beta0: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
++    """Bilinear edge-score weight at draft step 0 for DFlash-2. Defaults to
++    `0.5` when `dflash2_selector='tree'` and `1.0` for chain mode."""
++
++    dflash2_beta_deep: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
++    """Bilinear edge-score weight at draft steps `>= 1` for DFlash-2.
++    Defaults to `0.5` when `dflash2_selector='tree'` and `1.0` for chain
++    mode."""
++
++    dflash2_gamma: float | None = Field(
++        default=None, gt=0.0, le=1.0, allow_inf_nan=False
++    )
++    """Depth expansion discount factor in `(0, 1]` for DFlash-2 tree
++    drafting. Defaults to `1.0` when `dflash2_selector='tree'`."""
++
+     speculator_options: dict[str, Any] | None = None
+     """Options for a custom speculator, interpreted by its `SpeculatorConfig`,
+     which must list `"speculator_options"` in its `supported_options`."""
+@@ -812,6 +841,11 @@ class SpeculativeConfig:
+             "dspark_draft_topk",
+             "use_confidence_head",
+             "xpress_topc",
++            "dflash2_selector",
++            "dflash2_tau",
++            "dflash2_beta0",
++            "dflash2_beta_deep",
++            "dflash2_gamma",
+             "fly_window_size",
+             "fly_entropy_threshold",
+             "fly_entropy_top_k",
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 62fc23e..45ab7d6 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1627,6 +1627,39 @@ class VllmConfig:
+                 "stall running decodes."
+             )
+ 
++    def _check_supports_spec_trees(self) -> None:
++        """Refuse what tree verification doesn't support. Custom logits
++        processors, model-specific samplers and attention backends are checked
++        by the model runner."""
++        spec_config = self.speculative_config
++        if spec_config is None or not spec_config.speculator_config.drafts_trees:
++            return
++        model_config = self.model_config
++        parallel_config = self.parallel_config
++        unsupported = {
++            "watermarking": self.watermark_config is not None,
++            "adaptive verification": spec_config.enable_adaptive_verification,
++            f"rejection_sample_method={spec_config.rejection_sample_method!r}": (
++                spec_config.rejection_sample_method != "standard"
++            ),
++            "trace replay": model_config is not None
++            and model_config.enable_trace_replay,
++            "sampling masks": model_config is not None
++            and model_config.return_sampling_mask,
++            "batch-sharded sampling": bool(
++                parallel_config.enable_batch_sharded_sampling
++            ),
++            "microbatching": parallel_config.use_ubatching,
++            "pipeline parallelism": parallel_config.pipeline_parallel_size > 1,
++            "prefill context parallelism": (
++                parallel_config.prefill_context_parallel_size > 1
++            ),
++        }
++        if names := [name for name, used in unsupported.items() if used]:
++            raise ValueError(
++                f"Tree speculative decoding does not support {', '.join(names)}."
++            )
++
+     def _check_supports_watermarking(
+         self,
+         config: "SamplingParams | BeamSearchParams | None" = None,
+@@ -1873,6 +1906,7 @@ class VllmConfig:
+         self._resolve_and_verify_engram_config()
+ 
+         self._check_supports_watermarking()
++        self._check_supports_spec_trees()
+         # Models may have supplied their own DCP defaults above; anything still
+         # unset falls back to the stock ones.
+         self.parallel_config.set_dcp_defaults()
+diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
+index 71dff35..17f6720 100644
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -402,6 +402,8 @@ def _dflash2_score_edges_kernel(
+     output_ptr,
+     anchor_stride,
+     vocab_size,
++    beta0,
++    beta_deep,
+     NUM_STEPS: tl.constexpr,
+     TOP_K: tl.constexpr,
+     RANK: tl.constexpr,
+@@ -442,10 +444,15 @@ def _dflash2_score_edges_kernel(
+         other=0.0,
+     )
+     weighted = predecessors.to(tl.float32) * hidden[None, :].to(tl.float32)
+-    edges = tl.dot(weighted.to(successors.dtype), tl.trans(successors))
++    edges = tl.dot(
++        weighted,
++        tl.trans(successors.to(tl.float32)),
++        input_precision="ieee",
++    )
++    beta = tl.where(step == 0, beta0, beta_deep)
+     tl.store(
+         output_ptr + (position * TOP_K + k[:, None]) * TOP_K + k[None, :],
+-        unary[None, :].to(tl.float32) + edges.to(tl.float32),
++        unary[None, :].to(tl.float32) + beta * edges,
+         mask=k_mask[:, None] & k_mask[None, :],
+     )
+ 
+@@ -462,6 +469,8 @@ def dflash2_score_edges_impl(
+     unary_logits: torch.Tensor,
+     hidden: torch.Tensor,
+     anchor_token_ids: torch.Tensor,
++    beta0: float = 1.0,
++    beta_deep: float = 1.0,
+ ) -> torch.Tensor:
+     output = _score_edges_output(candidate_ids)
+     num_reqs, steps, top_k = candidate_ids.shape
+@@ -478,6 +487,8 @@ def dflash2_score_edges_impl(
+         output,
+         anchor_token_ids.stride(0),
+         vocab_size,
++        float(beta0),
++        float(beta_deep),
+         NUM_STEPS=steps,
+         TOP_K=top_k,
+         RANK=rank,
+@@ -495,6 +506,8 @@ def dflash2_score_edges_fake(
+     unary_logits: torch.Tensor,
+     hidden: torch.Tensor,
+     anchor_token_ids: torch.Tensor,
++    beta0: float = 1.0,
++    beta_deep: float = 1.0,
+ ) -> torch.Tensor:
+     return _score_edges_output(candidate_ids)
+ 
+@@ -514,6 +527,8 @@ def _score_edges(
+     hidden: torch.Tensor,
+     anchor_token_ids: torch.Tensor,
+     top_k: int,
++    beta0: float = 1.0,
++    beta_deep: float = 1.0,
+ ) -> torch.Tensor:
+     if candidate_ids.is_cuda:
+         return torch.ops.vllm.dflash2_score_edges(
+@@ -523,6 +538,8 @@ def _score_edges(
+             unary_logits,
+             hidden,
+             anchor_token_ids,
++            float(beta0),
++            float(beta_deep),
+         )
+     return _score_edges_reference(
+         predecessor_table,
+@@ -532,6 +549,8 @@ def _score_edges(
+         hidden,
+         anchor_token_ids,
+         top_k,
++        beta0=beta0,
++        beta_deep=beta_deep,
+     )
+ 
+ 
+@@ -543,12 +562,14 @@ def _score_edges_reference(
+     hidden: torch.Tensor,
+     anchor_token_ids: torch.Tensor,
+     top_k: int,
++    beta0: float = 1.0,
++    beta_deep: float = 1.0,
+ ) -> torch.Tensor:
+     # A request still in chunked prefill anchors on its next prompt token, which
+     # can lie past the draft vocabulary (an audio placeholder, say). Its draft is
+     # discarded, so only keep the codebook lookup in range.
+     anchor_token_ids = anchor_token_ids.clamp(0, predecessor_table.shape[0] - 1)
+-    successors = successor_table[candidate_ids]
++    successors = successor_table[candidate_ids].float()
+     predecessor_ids = torch.cat(
+         (
+             anchor_token_ids[:, None, None].expand(-1, 1, top_k),
+@@ -556,10 +577,15 @@ def _score_edges_reference(
+         ),
+         dim=1,
+     )
+-    predecessors = predecessor_table[predecessor_ids]
+-    return unary_logits.float()[:, :, None] + torch.einsum(
+-        "blpr,blcr->blpc", predecessors * hidden[:, :, None], successors
++    predecessors = predecessor_table[predecessor_ids].float()
++    edges = torch.einsum(
++        "blpr,blcr->blpc", predecessors * hidden.float()[:, :, None], successors
+     )
++    if beta0 != 1.0 or beta_deep != 1.0:
++        beta = edges.new_full((1, edges.shape[1], 1, 1), float(beta_deep))
++        beta[:, 0] = float(beta0)
++        edges = edges * beta
++    return unary_logits.float()[:, :, None] + edges
+ 
+ 
+ @support_torch_compile
+@@ -597,6 +623,8 @@ class CandidateSelector(nn.Module):
+         unary_logits: torch.Tensor,
+         hidden_states: torch.Tensor,
+         anchor_token_ids: torch.Tensor,
++        beta0: float = 1.0,
++        beta_deep: float = 1.0,
+     ) -> torch.Tensor:
+         hidden = self.hidden_projection(hidden_states)
+         return _score_edges(
+@@ -607,6 +635,8 @@ class CandidateSelector(nn.Module):
+             hidden,
+             anchor_token_ids,
+             self.top_k,
++            beta0=beta0,
++            beta_deep=beta_deep,
+         )
+ 
+ 
+diff --git a/vllm/models/beam/amd/dflash2.py b/vllm/models/beam/amd/dflash2.py
+index d10b1e9..489c96f 100644
+--- a/vllm/models/beam/amd/dflash2.py
++++ b/vllm/models/beam/amd/dflash2.py
+@@ -305,6 +305,8 @@ class DFlash2BeamCandidateSelector(nn.Module):
+         unary_logits: torch.Tensor,
+         hidden_states: torch.Tensor,
+         anchor_token_ids: torch.Tensor,
++        beta0: float = 1.0,
++        beta_deep: float = 1.0,
+     ) -> torch.Tensor:
+         """Edge scores `[requests, steps, top_k (predecessor), top_k]`."""
+         assert hidden_states.dtype == torch.bfloat16
+@@ -316,6 +318,8 @@ class DFlash2BeamCandidateSelector(nn.Module):
+             self.hidden_projection(hidden_states),
+             anchor_token_ids,
+             self.top_k,
++            beta0=beta0,
++            beta_deep=beta_deep,
+         )
+ 
+ 
+diff --git a/vllm/models/beam/nvidia/dflash2.py b/vllm/models/beam/nvidia/dflash2.py
+index b53d96d..c32cc74 100644
+--- a/vllm/models/beam/nvidia/dflash2.py
++++ b/vllm/models/beam/nvidia/dflash2.py
+@@ -293,6 +293,8 @@ class DFlash2BeamCandidateSelector(nn.Module):
+         unary_logits: torch.Tensor,
+         hidden_states: torch.Tensor,
+         anchor_token_ids: torch.Tensor,
++        beta0: float = 1.0,
++        beta_deep: float = 1.0,
+     ) -> torch.Tensor:
+         """Edge scores `[requests, steps, top_k (predecessor), top_k]`."""
+         assert hidden_states.dtype == torch.bfloat16
+@@ -304,6 +306,8 @@ class DFlash2BeamCandidateSelector(nn.Module):
+             self.hidden_projection(hidden_states),
+             anchor_token_ids,
+             self.top_k,
++            beta0=beta0,
++            beta_deep=beta_deep,
+         )
+ 
+ 
+diff --git a/vllm/sampling_params.py b/vllm/sampling_params.py
+index 4589222..b2a161d 100644
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -977,6 +977,18 @@ class SamplingParams(
+             return self.logprobs
+         return len(self.logprob_token_ids) if self.logprob_token_ids else None
+ 
++    def supports_spec_tree(self) -> bool:
++        """Whether the target sampler can verify these settings on a tree."""
++        return (
++            self.structured_outputs is None
++            and self.repetition_penalty == 1.0
++            and self.frequency_penalty == 0.0
++            and self.presence_penalty == 0.0
++            and not self.bad_words
++            and self.thinking_token_budget is None
++            and self.logprob_token_ids is None
++        )
++
+     def clone(self) -> "SamplingParams":
+         """If skip_clone is True, uses shallow copy instead of deep copy."""
+         if self.skip_clone:
+diff --git a/vllm/v1/attention/backend.py b/vllm/v1/attention/backend.py
+index 410c8b2..3ef9283 100644
+--- a/vllm/v1/attention/backend.py
++++ b/vllm/v1/attention/backend.py
+@@ -70,6 +70,9 @@ class AttentionBackend(ABC):
+     # Can forward() run with key/value omitted after a fused op wrote the cache?
+     supports_kv_cache_update_bypass: bool = False
+ 
++    # Does it verify tree drafts along `CommonAttentionMetadata.spec_tree_parents`?
++    supports_spec_tree_verify: ClassVar[bool] = False
++
+     @staticmethod
+     def get_supported_kernel_block_sizes(
+         kv_cache_spec: "KVCacheSpec | None" = None,
+@@ -510,6 +513,22 @@ class CommonAttentionMetadata:
+     this KV cache group, planned by the scheduler. `None` when no row exports
+     a checkpoint."""
+ 
++    spec_tree_parents: torch.Tensor | None = None
++    """(batch_size, num_speculative_tokens + 1) parent of each verify row of a
++    speculator that drafts trees: row r of request i's query attends its
++    context, itself and its ancestors along `spec_tree_parents[i]` (-1 at the
++    root, -2 for unused sparse slots; a chain for requests without drafts).
++    `None` for chain speculation. Only backends that declare
++    `supports_spec_tree_verify` read it."""
++
++    spec_tree_depths: torch.Tensor | None = None
++    """(batch_size, num_speculative_tokens + 1) int32 logical depth of each
++    verify row, populated alongside `spec_tree_parents` by `SpecTreeInputs`."""
++
++    spec_tree_anc_masks: torch.Tensor | None = None
++    """(batch_size, num_speculative_tokens + 1) int64 ancestor bitmask of each
++    verify row (bit k is set iff row k is row r or an ancestor of row r)."""
++
+     _num_computed_tokens_cache: torch.Tensor | None = None
+     _token_to_req_indices_cache: torch.Tensor | None = None
+ 
+diff --git a/vllm/v1/attention/backends/flashinfer.py b/vllm/v1/attention/backends/flashinfer.py
+index 92733c0..7ff8a43 100644
+--- a/vllm/v1/attention/backends/flashinfer.py
++++ b/vllm/v1/attention/backends/flashinfer.py
+@@ -720,6 +720,7 @@ def _kernel_block_sizes(
+ 
+ 
+ class FlashInferBackend(AttentionBackend):
++    supports_spec_tree_verify: ClassVar[bool] = True
+     supports_kv_cache_update_bypass: bool = True
+ 
+     @classmethod
+@@ -1081,6 +1082,42 @@ class FlashInferMetadata:
+     mm_prefill_ranges: torch.Tensor | None = None
+ 
+ 
++@triton.jit
++def _pack_xqa_tree_mask_kernel(
++    ancestors, query_start_loc, out, ancestor_stride,
++    TREE_SIZE: tl.constexpr, BLOCK: tl.constexpr,
++):
++    req = tl.program_id(0)
++    start = tl.load(query_start_loc + req)
++    end = tl.load(query_start_loc + req + 1)
++    row = tl.arange(0, BLOCK)
++    valid = (row < end - start) & (row < TREE_SIZE)
++    mask = tl.load(ancestors + req * ancestor_stride + row, mask=valid, other=0)
++    # XQA reads one aligned word per query row, with the root at bit zero.
++    tl.store(out + 2 * (start + row), mask.to(tl.uint16), mask=valid)
++    tl.store(out + 2 * (start + row) + 1, 0, mask=valid)
++
++
++def _pack_xqa_tree_mask(
++    ancestors: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    buffer: torch.Tensor,
++    num_decode_tokens: int,
++    q_len_per_req: int,
++    ragged: bool,
++) -> torch.Tensor:
++    num_decodes = query_start_loc.numel() - 1
++    tree_size = ancestors.shape[1]
++    if not 1 <= q_len_per_req <= tree_size <= 16:
++        raise ValueError("FlashInfer XQA tree verification supports up to 16 rows.")
++    mask = buffer[:num_decode_tokens]
++    _pack_xqa_tree_mask_kernel[(num_decodes,)](
++        ancestors, query_start_loc, mask, ancestors.stride(0),
++        tree_size, triton.next_power_of_2(tree_size), num_warps=1,
++    )
++    return mask if ragged else mask.view(num_decodes, q_len_per_req, 2)
++
++
+ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+     kv_cache_spec: AttentionSpec
+     reorder_batch_threshold: int = 1
+@@ -1139,6 +1176,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+             if speculative_config is not None
+             else 0
+         )
++        self._tree_decode_mask = (
++            torch.empty((self.max_num_batched_tokens, 2), dtype=torch.uint16, device=device)
++            if speculative_config is not None
++            and speculative_config.speculator_config.drafts_trees
++            else None
++        )
+         self.enable_cuda_graph = (
+             self.compilation_config.cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+         )
+@@ -1911,6 +1954,23 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+         num_reqs = common_attn_metadata.num_reqs
+         num_actual_tokens = common_attn_metadata.num_actual_tokens
+         causal = common_attn_metadata.causal
++        tree_masks = common_attn_metadata.spec_tree_anc_masks
++        if tree_masks is not None and (
++            not self.use_xqa
++            or self.window_left >= 0
++            or self.sliding_window_lefts
++            or causal is not True
++            or self.use_doc_segments
++            or self.has_sinks
++            or self.logits_soft_cap
++            or not current_platform.is_device_capability_family(120)
++            or not self.is_kvcache_nvfp4
++            or tree_masks.shape[1] > min(16, self.reorder_batch_threshold)
++        ):
++            raise NotImplementedError(
++                "FlashInfer tree verification requires causal global NVFP4 XQA "
++                "on SM12x with at most 16 decode rows."
++            )
+         dynamic_causal = isinstance(causal, torch.Tensor)
+         assert not dynamic_causal or self.vllm_config.diffusion_config is not None
+         if self.use_doc_segments and (
+@@ -1951,6 +2011,10 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+                 common_attn_metadata.seq_lens_cpu_upper_bound,
+             )
+         use_mm_prefix = num_mm_tokens > 0
++        if tree_masks is not None and use_mm_prefix:
++            raise NotImplementedError(
++                "FlashInfer tree verification does not support multimodal-prefix ranges."
++            )
+ 
+         route_decode = not dynamic_causal and (causal or self.use_xqa)
+         if route_decode:
+@@ -2439,7 +2503,17 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+                     )
+                 )
+                 decode_mask = None
+-                if self.use_xqa:
++                if tree_masks is not None and q_len_per_req > 1:
++                    assert self._tree_decode_mask is not None
++                    decode_mask = _pack_xqa_tree_mask(
++                        tree_masks,
++                        qo_indptr[: num_decodes + 1],
++                        self._tree_decode_mask,
++                        num_decode_tokens,
++                        q_len_per_req,
++                        ragged=q_cu_seq_lens is not None,
++                    )
++                elif self.use_xqa:
+                     decode_mask = self._get_decode_mask(
+                         q_len_per_req,
+                         ragged_q_lens,
+diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
+index 5548013..1def655 100644
+--- a/vllm/v1/attention/backends/triton_attn.py
++++ b/vllm/v1/attention/backends/triton_attn.py
+@@ -90,6 +90,9 @@ class TritonAttentionMetadata:
+     mm_prefix_range_tensor: torch.Tensor | None = None
+     rswa_prefix_lens: torch.Tensor | None = None
+     rswa_window: int | None = None
++    spec_tree_parents: torch.Tensor | None = None
++    spec_tree_depths: torch.Tensor | None = None
++    spec_tree_anc_masks: torch.Tensor | None = None
+ 
+ 
+ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMetadata]):
+@@ -303,6 +306,10 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
+             attn_metadata.rswa_prefix_lens = persistent_prefix_lens
+             attn_metadata.rswa_window = self.rswa_window
+ 
++        attn_metadata.spec_tree_parents = common_attn_metadata.spec_tree_parents
++        attn_metadata.spec_tree_depths = common_attn_metadata.spec_tree_depths
++        attn_metadata.spec_tree_anc_masks = common_attn_metadata.spec_tree_anc_masks
++
+         return attn_metadata
+ 
+     def update_draft_decode_metadata(self, _metadata: TritonAttentionMetadata) -> None:
+@@ -310,6 +317,8 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
+ 
+ 
+ class TritonAttentionBackend(AttentionBackend):
++    supports_spec_tree_verify: ClassVar[bool] = True
++
+     @classmethod
+     def customize_spec(cls, spec: "AttentionSpec") -> "AttentionSpec":
+         """Per-token-head modes pack inline fp32 scales after each head's
+@@ -717,6 +726,14 @@ class TritonAttentionImpl(AttentionImpl):
+         if mm_prefix_range_tensor is not None and not layer.use_mm_prefix:
+             mm_prefix_range_tensor = None
+ 
++        if (
++            attn_metadata.spec_tree_parents is not None
++            and self._kv_quant_mode == KVQuantMode.INT4_PER_TOKEN_HEAD
++        ):
++            raise NotImplementedError(
++                "INT4_PER_TOKEN_HEAD KV cache does not support tree verification."
++            )
++
+         unified_attention(
+             q=query[:num_actual_tokens],
+             k=key_cache,
+@@ -754,6 +771,9 @@ class TritonAttentionImpl(AttentionImpl):
+             mm_prefix_clamp_sliding_window=getattr(
+                 layer, "mm_prefix_clamp_sliding_window", False
+             ),
++            spec_tree_parents=attn_metadata.spec_tree_parents,
++            spec_tree_depths=attn_metadata.spec_tree_depths,
++            spec_tree_anc_masks=attn_metadata.spec_tree_anc_masks,
+         )
+ 
+         return output
+diff --git a/vllm/v1/attention/ops/triton_attention_helpers.py b/vllm/v1/attention/ops/triton_attention_helpers.py
+index 3eadb8e..099c287 100644
+--- a/vllm/v1/attention/ops/triton_attention_helpers.py
++++ b/vllm/v1/attention/ops/triton_attention_helpers.py
+@@ -197,6 +197,8 @@ def compute_tile_loop_bounds(
+     mm_prefix_range_ptr=None,
+     seq_idx=0,
+     segm_base_tile_or_0=0,
++    USE_SPEC_TREE: tl.constexpr = False,
++    tree_q_abs_lo=0,
+ ):
+     """Compute the tile-loop bounds `(loop_lo, loop_hi)` and the
+     derived `max_seq_prefix_len` used for per-tile masking.
+@@ -260,7 +262,7 @@ def compute_tile_loop_bounds(
+         # where q_abs = context_len + q
+         # The union of allowed key positions for this Q-block is:
+         # [context_len + qpos_lo - SLIDING_WINDOW + 1, context_len + qpos_hi]
+-        q_abs = context_len + qpos_lo
++        q_abs = tree_q_abs_lo if USE_SPEC_TREE else context_len + qpos_lo
+         if CHUNK_LOOKBACK > -1:
+             first_allowed_key = ((q_abs // CHUNK_SIZE) - CHUNK_LOOKBACK) * CHUNK_SIZE
+         else:
+@@ -516,3 +518,79 @@ def softmax_step(S, M, L):
+     # update constants
+     L_new = L * alpha + l_j
+     return m_j, L_new, P, alpha
++
++
++@triton.jit
++def _compute_spec_tree_masks_kernel(
++    parents_ptr,
++    parents_stride,
++    depths_ptr,
++    depths_stride,
++    anc_masks_ptr,
++    anc_masks_stride,
++    TREE_SIZE: tl.constexpr,
++    PADDED_TREE_SIZE: tl.constexpr,
++):
++    seq_idx = tl.program_id(0)
++    rows = tl.arange(0, PADDED_TREE_SIZE)
++    valid = rows < TREE_SIZE
++    raw_parents = tl.load(
++        parents_ptr + seq_idx * parents_stride + rows,
++        mask=valid,
++        other=-2,
++    )
++    parents = tl.where(
++        (rows > 0) & valid & (raw_parents >= 0) & (raw_parents < rows),
++        raw_parents,
++        tl.where((rows > 0) & valid & (raw_parents == -2), -2, rows - 1),
++    )
++    one_i64 = tl.full([], 1, dtype=tl.int64)
++    depth = tl.zeros([PADDED_TREE_SIZE], dtype=tl.int32)
++    anc_mask = tl.where(
++        rows == 0,
++        tl.full([PADDED_TREE_SIZE], 1, dtype=tl.int64),
++        tl.zeros([PADDED_TREE_SIZE], dtype=tl.int64),
++    )
++    for i in range(1, TREE_SIZE):
++        parent = tl.sum(tl.where(rows == i, parents, 0))
++        unused_i = parent == -2
++        parent_depth = tl.sum(tl.where(rows == parent, depth, 0))
++        parent_anc = tl.sum(tl.where(rows == parent, anc_mask, 0))
++        depth = tl.where(rows == i, tl.where(unused_i, 1, parent_depth + 1), depth)
++        anc_mask = tl.where(
++            rows == i,
++            tl.where(unused_i, one_i64, parent_anc) | (one_i64 << i),
++            anc_mask,
++        )
++    tl.store(depths_ptr + seq_idx * depths_stride + rows, depth, mask=valid)
++    tl.store(anc_masks_ptr + seq_idx * anc_masks_stride + rows, anc_mask, mask=valid)
++
++
++def compute_spec_tree_masks(spec_tree_parents):
++    """Compute `(depths, anc_masks)` from `[num_seqs, tree_size]` parents."""
++    import torch
++
++    num_seqs, tree_size = spec_tree_parents.shape
++    if tree_size > 63:
++        raise ValueError(
++            f"Tree attention supports at most 63 verify rows, got {tree_size}."
++        )
++    depths = torch.empty(
++        (num_seqs, tree_size), dtype=torch.int32, device=spec_tree_parents.device
++    )
++    anc_masks = torch.empty(
++        (num_seqs, tree_size), dtype=torch.int64, device=spec_tree_parents.device
++    )
++    if num_seqs > 0:
++        _compute_spec_tree_masks_kernel[(num_seqs,)](
++            spec_tree_parents,
++            spec_tree_parents.stride(0),
++            depths,
++            depths.stride(0),
++            anc_masks,
++            anc_masks.stride(0),
++            TREE_SIZE=tree_size,
++            PADDED_TREE_SIZE=triton.next_power_of_2(tree_size),
++            num_warps=1,
++        )
++    return depths, anc_masks
+diff --git a/vllm/v1/attention/ops/triton_unified_attention.py b/vllm/v1/attention/ops/triton_unified_attention.py
+index 59733e3..247029e 100644
+--- a/vllm/v1/attention/ops/triton_unified_attention.py
++++ b/vllm/v1/attention/ops/triton_unified_attention.py
+@@ -20,6 +20,7 @@ from vllm.v1.attention.ops.triton_attention_helpers import (
+     apply_alibi_to_score,
+     apply_softcap,
+     compute_kv_seq_mask,
++    compute_spec_tree_masks,
+     compute_tile_loop_bounds,
+     find_seq_idx,
+     init_softmax_M,
+@@ -415,6 +416,12 @@ def kernel_unified_attention(
+     v_cache_delta: tl.int64 = 0,
+     K_ALIGN: tl.constexpr = 1,
+     V_ALIGN: tl.constexpr = 1,
++    USE_SPEC_TREE: tl.constexpr = False,
++    TREE_SIZE: tl.constexpr = 0,
++    spec_tree_depths_ptr=None,
++    spec_tree_anc_masks_ptr=None,
++    spec_tree_depths_stride: tl.int64 = 0,
++    spec_tree_anc_stride: tl.int64 = 0,
+ ):
+     # Strides as visible multiples of the alignment found by kv_tile_alignment,
+     # and V addressed from K, let the K/V tile loads compile to vector loads.
+@@ -547,6 +554,31 @@ def kernel_unified_attention(
+     if USE_QQ_BIAS:
+         qq_bias_row_ptrs = qq_bias_ptr + query_pos[:, None] * qq_bias_stride_0
+ 
++    is_tree_seq = False
++    q_depth = query_pos
++    q_anc_mask = tl.zeros([BLOCK_M], dtype=tl.int64)
++    tree_q_abs_lo = context_len + q_block_local_idx * BLOCK_Q
++    if USE_SPEC_TREE:
++        is_tree_seq = cur_batch_query_len <= TREE_SIZE
++        tree_q_mask = is_tree_seq & query_mask_0
++        q_depth = tl.load(
++            spec_tree_depths_ptr + seq_idx * spec_tree_depths_stride + query_pos,
++            mask=tree_q_mask,
++            other=0,
++        )
++        q_depth = tl.where(is_tree_seq, q_depth, query_pos)
++        q_anc_mask = tl.load(
++            spec_tree_anc_masks_ptr + seq_idx * spec_tree_anc_stride + query_pos,
++            mask=tree_q_mask,
++            other=0,
++        )
++        min_q_depth = tl.min(tl.where(query_mask_0, q_depth, TREE_SIZE))
++        tree_q_abs_lo = tl.where(
++            is_tree_seq,
++            context_len + min_q_depth,
++            context_len + q_block_local_idx * BLOCK_Q,
++        )
++
+     loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
+         context_len,
+         seq_len,
+@@ -571,6 +603,8 @@ def kernel_unified_attention(
+         mm_prefix_range_ptr,
+         seq_idx,
+         segm_base_tile_or_0=segm_base_tile,
++        USE_SPEC_TREE=USE_SPEC_TREE,
++        tree_q_abs_lo=tree_q_abs_lo,
+     )
+ 
+     # iterate through tiles (now limited to the sliding window range)
+@@ -644,10 +678,27 @@ def kernel_unified_attention(
+             v_tile_mask = tile_mask
+             if MASK_V_IN_LOAD:
+                 # P is 0 outside the window, but stale blocks may hold inf/NaN.
+-                v_tile_mask = v_tile_mask & (
+-                    context_len + q_block_local_idx * BLOCK_Q - seq_offset
+-                    < SLIDING_WINDOW
+-                )
++                if USE_SPEC_TREE:
++                    is_tk_v = (
++                        is_tree_seq
++                        & (seq_offset >= context_len)
++                        & (seq_offset < seq_len)
++                    )
++                    tk_v = tl.where(is_tk_v, seq_offset - context_len, 0)
++                    kd_v = tl.load(
++                        spec_tree_depths_ptr + seq_idx * spec_tree_depths_stride + tk_v,
++                        mask=is_tk_v,
++                        other=0,
++                    )
++                    k_abs_v = tl.where(is_tk_v, context_len + kd_v, seq_offset)
++                    v_tile_mask = v_tile_mask & (
++                        tree_q_abs_lo - k_abs_v < SLIDING_WINDOW
++                    )
++                else:
++                    v_tile_mask = v_tile_mask & (
++                        context_len + q_block_local_idx * BLOCK_Q - seq_offset
++                        < SLIDING_WINDOW
++                    )
+             V_load = tl.load(
+                 value_cache_ptr + v_offset,
+                 mask=dim_mask[None, :] & v_tile_mask[:, None],
+@@ -675,26 +726,67 @@ def kernel_unified_attention(
+                 v_scale_cache_ptr + v_scale_idx, mask=tile_mask, other=1.0
+             )
+ 
+-        query_abs_pos = context_len + query_pos[:, None]
+-        seq_mask = compute_kv_seq_mask(
+-            query_abs_pos,
+-            seq_offset,
+-            seq_idx,
+-            seq_len,
+-            mm_prefix_range_ptr,
+-            SLIDING_WINDOW,
+-            USE_MM_PREFIX,
+-            MAX_MM_RANGES,
+-            USE_CAUSAL,
+-            USE_PER_SEQ_CAUSAL,
+-            per_seq_causal_ptr,
+-            rswa_prefix_lens_ptr,
+-            R_SWA_WINDOW,
+-            USE_R_SWA,
+-            CHUNK_LOOKBACK,
+-            CHUNK_SIZE,
+-            MM_PREFIX_CLAMP_SW,
+-        )
++        key_abs_pos_1d = seq_offset
++        if USE_SPEC_TREE:
++            is_tree_k = (
++                is_tree_seq & (seq_offset >= context_len) & (seq_offset < seq_len)
++            )
++            tree_k = tl.where(is_tree_k, seq_offset - context_len, 0)
++            k_depth = tl.load(
++                spec_tree_depths_ptr + seq_idx * spec_tree_depths_stride + tree_k,
++                mask=is_tree_k,
++                other=0,
++            )
++            key_abs_pos_1d = tl.where(is_tree_k, context_len + k_depth, seq_offset)
++            query_abs_pos = context_len + q_depth[:, None]
++            is_prefix_k = seq_offset[None, :] < context_len
++            is_anc_k = ((q_anc_mask[:, None] >> tree_k[None, :].to(tl.int64)) & 1) != 0
++            tree_mask = is_prefix_k | (is_tree_k[None, :] & is_anc_k)
++            if SLIDING_WINDOW > 0 and not USE_R_SWA:
++                tree_mask = tree_mask & (
++                    (query_abs_pos - key_abs_pos_1d[None, :]) < SLIDING_WINDOW
++                )
++            causal_mask = compute_kv_seq_mask(
++                context_len + query_pos[:, None],
++                seq_offset,
++                seq_idx,
++                seq_len,
++                mm_prefix_range_ptr,
++                SLIDING_WINDOW,
++                USE_MM_PREFIX,
++                MAX_MM_RANGES,
++                USE_CAUSAL,
++                USE_PER_SEQ_CAUSAL,
++                per_seq_causal_ptr,
++                rswa_prefix_lens_ptr,
++                R_SWA_WINDOW,
++                USE_R_SWA,
++                CHUNK_LOOKBACK,
++                CHUNK_SIZE,
++                MM_PREFIX_CLAMP_SW,
++            )
++            seq_mask = tl.where(is_tree_seq, tree_mask, causal_mask)
++        else:
++            query_abs_pos = context_len + query_pos[:, None]
++            seq_mask = compute_kv_seq_mask(
++                query_abs_pos,
++                seq_offset,
++                seq_idx,
++                seq_len,
++                mm_prefix_range_ptr,
++                SLIDING_WINDOW,
++                USE_MM_PREFIX,
++                MAX_MM_RANGES,
++                USE_CAUSAL,
++                USE_PER_SEQ_CAUSAL,
++                per_seq_causal_ptr,
++                rswa_prefix_lens_ptr,
++                R_SWA_WINDOW,
++                USE_R_SWA,
++                CHUNK_LOOKBACK,
++                CHUNK_SIZE,
++                MM_PREFIX_CLAMP_SW,
++            )
+ 
+         # S : (BLOCK_M, TILE_SIZE)
+         S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
+@@ -726,8 +818,11 @@ def kernel_unified_attention(
+         acc = acc * alpha[:, None]
+ 
+         if SLIDING_WINDOW and not MASK_V_IN_LOAD:
+-            qpos_lo = q_block_local_idx * BLOCK_Q
+-            dist = context_len + qpos_lo - seq_offset[:, None]
++            if USE_SPEC_TREE:
++                dist = tree_q_abs_lo - key_abs_pos_1d[:, None]
++            else:
++                qpos_lo = q_block_local_idx * BLOCK_Q
++                dist = context_len + qpos_lo - seq_offset[:, None]
+             if USE_PER_SEQ_CAUSAL:
+                 is_causal_seq = tl.load(per_seq_causal_ptr + seq_idx)
+                 sw_mask_v = tl.where(
+@@ -1216,6 +1311,9 @@ def unified_attention(
+     # WINDOW_SEGMENTS). Takes effect only for plain causal sliding windows;
+     # False forces the whole-sequence split (for testing and A/B runs).
+     window_aware_segments: bool = True,
++    spec_tree_parents: torch.Tensor | None = None,
++    spec_tree_depths: torch.Tensor | None = None,
++    spec_tree_anc_masks: torch.Tensor | None = None,
+ ):
+     # Resolve causal: bool or per-seq tensor.
+     use_per_seq_causal = isinstance(causal, torch.Tensor)
+@@ -1637,6 +1735,20 @@ def unified_attention(
+     # causal window and one query token per sequence (what
+     # split_k_segment_layout assumes), split only the window's tiles
+     # instead. Every other case keeps the whole-sequence split.
++    use_spec_tree = spec_tree_parents is not None
++    spec_tree_size = 0
++    st_depths_stride = 0
++    st_anc_stride = 0
++    if use_spec_tree:
++        assert spec_tree_parents is not None
++        if spec_tree_depths is None or spec_tree_anc_masks is None:
++            spec_tree_depths, spec_tree_anc_masks = compute_spec_tree_masks(
++                spec_tree_parents
++            )
++        spec_tree_size = spec_tree_parents.shape[1]
++        st_depths_stride = spec_tree_depths.stride(0)
++        st_anc_stride = spec_tree_anc_masks.stride(0)
++
+     window_segments = (
+         use_3d
+         and window_aware_segments
+@@ -1647,6 +1759,7 @@ def unified_attention(
+         and not use_per_seq_causal
+         and not use_mm_prefix
+         and not use_rswa
++        and not use_spec_tree
+     )
+     # The kernel signature is the same for 2D and 3D — only the launch
+     # grid + a handful of constexpr toggles differ.  Per-token-head scale
+@@ -1790,6 +1903,12 @@ def unified_attention(
+         v_cache_delta=v_cache_delta,
+         K_ALIGN=k_align,
+         V_ALIGN=v_align,
++        USE_SPEC_TREE=use_spec_tree,
++        TREE_SIZE=spec_tree_size,
++        spec_tree_depths_ptr=spec_tree_depths if use_spec_tree else None,
++        spec_tree_anc_masks_ptr=spec_tree_anc_masks if use_spec_tree else None,
++        spec_tree_depths_stride=st_depths_stride,
++        spec_tree_anc_stride=st_anc_stride,
+         **launch_kwargs,
+     )
+ 
+diff --git a/vllm/v1/core/sched/async_scheduler.py b/vllm/v1/core/sched/async_scheduler.py
+index 142c82e..70cb28f 100644
+--- a/vllm/v1/core/sched/async_scheduler.py
++++ b/vllm/v1/core/sched/async_scheduler.py
+@@ -48,7 +48,9 @@ class AsyncScheduler(Scheduler):
+             request.num_output_placeholder_steps += 1
+             # Add placeholders for the new draft/spec tokens.
+             # We will update the actual spec token ids in the worker process.
+-            request.spec_token_ids = spec_token_placeholders
++            request.spec_token_ids = (
++                spec_token_placeholders if self._request_allows_drafts(request) else []
++            )
+ 
+             # Set the next step index in which this request is eligible to be
+             # scheduled for decode (for PP microbatching).
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 65eee35..9137af7 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -350,6 +350,10 @@ class Scheduler(SchedulerInterface):
+                 self.encoder_cache_manager.get_cached_num_encoder_embeds
+             )
+         speculative_config = vllm_config.speculative_config
++        self.drafts_spec_trees = (
++            speculative_config is not None
++            and speculative_config.speculator_config.drafts_trees
++        )
+         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
+         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
+         # DSV41 SWA bounded replay: groups that declare a replay window are rebuilt
+@@ -552,6 +556,10 @@ class Scheduler(SchedulerInterface):
+         # Workers poll for finished transfers while it is non-empty.
+         self._kv_transfer_req_ids: set[str] = set()
+ 
++    def _request_allows_drafts(self, request: Request) -> bool:
++        params = request.sampling_params
++        return not self.drafts_spec_trees or params is None or params.supports_spec_tree()
++
+     def _drafts_unused(
+         self, request: Request, num_computed_tokens: int, num_new_tokens: int
+     ) -> bool:
+@@ -579,6 +587,9 @@ class Scheduler(SchedulerInterface):
+             num_new_tokens: Tokens scheduled for this step.
+ 
+         """
++        if not self._request_allows_drafts(request):
++            return True
++
+         # Case 1: a non-final prefill chunk stops before the request's last
+         # known token, so this step samples nothing.
+         if num_computed_tokens + num_new_tokens < request.num_tokens:
+@@ -1521,6 +1532,7 @@ class Scheduler(SchedulerInterface):
+                     if (
+                         (self.num_spec_tokens > 0 and self.dynamic_sd_lookup is None)
+                         and self.num_sampled_tokens_per_step > 0
++                        and self._request_allows_drafts(request)
+                         and num_new_tokens == 1
+                         and not prefill_scheduled
+                         and (scheduled_running_reqs or num_computed_tokens > 0)
+@@ -3487,8 +3499,9 @@ class Scheduler(SchedulerInterface):
+                 # The request may have been finished. Skip.
+                 continue
+ 
+-            if request.is_prefill_chunk:
+-                # Ignore draft tokens for prefill chunks.
++            if request.is_prefill_chunk or not self._request_allows_drafts(request):
++                # Ignore drafts before sampling starts or where tree verification
++                # cannot use the request's sampling settings.
+                 if request.spec_token_ids:
+                     request.spec_token_ids = []
+                 continue
+diff --git a/vllm/v1/worker/gpu/attn_utils.py b/vllm/v1/worker/gpu/attn_utils.py
+index 03e4375..a49e254 100644
+--- a/vllm/v1/worker/gpu/attn_utils.py
++++ b/vllm/v1/worker/gpu/attn_utils.py
+@@ -230,6 +230,32 @@ def get_kv_sharing_fast_prefill_eligible_layers(
+     return eligible_layers
+ 
+ 
++def check_spec_tree_support(
++    attn_groups: list[list[AttentionGroup]],
++    target_layer_names: set[str] | None,
++) -> None:
++    """Fail closed for a speculator that drafts trees: every target layer's
++    backend, recurrent ones included, must verify them. Draft layers verify
++    nothing, even when they share a KV cache group with target layers."""
++    unsupported = sorted(
++        {
++            group.backend.get_name()
++            for groups in attn_groups
++            for group in groups
++            if not group.backend.__dict__.get("supports_spec_tree_verify", False)
++            and (
++                target_layer_names is None
++                or not target_layer_names.isdisjoint(group.layer_names)
++            )
++        }
++    )
++    if unsupported:
++        raise ValueError(
++            "The speculator drafts trees, but the target attention backend(s) "
++            f"{', '.join(unsupported)} do not verify them."
++        )
++
++
+ def init_attn_backend(
+     kv_cache_config: KVCacheConfig,
+     vllm_config: VllmConfig,
+@@ -518,6 +544,9 @@ def build_attn_metadata(
+     ubatch_idx: int = 0,
+     fast_prefill: FastPrefillBatchMetadata | None = None,
+     req_idx: np.ndarray | None = None,
++    spec_tree_parents: torch.Tensor | None = None,
++    spec_tree_depths: torch.Tensor | None = None,
++    spec_tree_anc_masks: torch.Tensor | None = None,
+     pcp_partitioned: bool = False,
+ ) -> dict[str, Any]:
+     seq_lens = seq_lens[:num_reqs]
+@@ -592,6 +621,9 @@ def build_attn_metadata(
+             rswa_prefix_lens=rswa_prefix_lens,
+             req_idx=req_idx,
+             _token_to_req_indices_cache=token_to_req_indices,
++            spec_tree_parents=spec_tree_parents,
++            spec_tree_depths=spec_tree_depths,
++            spec_tree_anc_masks=spec_tree_anc_masks,
+             **common_attn_metadata_extra_kwargs,
+         )
+ 
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+index cc019cd..04e4b09 100644
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -979,12 +979,15 @@ def prepare_inputs_to_capture(
+     pcp_manager: "PCPManager | None" = None,
+     slot_mappings_buffer: torch.Tensor | None = None,
+ ) -> AttentionState:
++    # Only uniform multi-token decode graphs replay tree verification.
++    capture_spec_tree = full_cudagraph and max_query_len is not None and max_query_len > 1
+     if full_cudagraph and max_query_len is None:
+         # Mixed graphs can replay a single prefill spanning the entire batch,
+         # even when the dummy batch distributes one token to each request.
+         max_query_len = num_tokens
+     input_batch = InputBatch.make_dummy(
+-        num_reqs, num_tokens, input_buffers, max_query_len=max_query_len
++        num_reqs, num_tokens, input_buffers,
++        max_query_len=max_query_len, capture_spec_tree=capture_spec_tree,
+     )
+     if pcp_manager is not None:
+         input_batch, _ = pcp_manager.prepare_inputs_for_capture_or_profile(input_batch)
+diff --git a/vllm/v1/worker/gpu/input_batch.py b/vllm/v1/worker/gpu/input_batch.py
+index 89db663..f7c342f 100644
+--- a/vllm/v1/worker/gpu/input_batch.py
++++ b/vllm/v1/worker/gpu/input_batch.py
+@@ -37,6 +37,11 @@ class InputBuffers:
+         self.dcp_local_seq_lens = torch.zeros(
+             max_num_reqs, dtype=torch.int32, device=device
+         )
++        # Persistent tree verify buffers set by SpecTreeInputs so CUDA graph
++        # capture and replay always read the same GPU addresses.
++        self.spec_tree_parents: torch.Tensor | None = None
++        self.spec_tree_depths: torch.Tensor | None = None
++        self.spec_tree_anc_masks: torch.Tensor | None = None
+ 
+ 
+ @dataclass(slots=True)
+@@ -136,6 +141,17 @@ class InputBatch:
+     # group_id -> {row_idx: (checkpoint_offset, checkpoint_block_id)}.
+     mamba_prefill_checkpoints: dict[int, dict[int, tuple[int, int]]] | None = None
+ 
++    # [num_reqs_padded, num_speculative_tokens + 1] parent of each verify row
++    # within its request (-1 for the root, chains for requests without drafts).
++    # Set only when the speculator drafts trees; see `SpecTreeInputs`.
++    spec_tree_parents: torch.Tensor | None = None
++    spec_tree_depths: torch.Tensor | None = None
++    spec_tree_anc_masks: torch.Tensor | None = None
++    # Set by the tree rejection sampler: `[num_reqs, num_speculative_tokens + 1]`
++    # verify row at each depth of the accepted path, whose length is the
++    # request's `num_sampled` (0 within a prefill).
++    spec_tree_path: torch.Tensor | None = None
++
+     dflash_retain_context_req_ids: set[str] | None = None
+ 
+     @classmethod
+@@ -149,6 +165,7 @@ class InputBatch:
+         uniform_token_count: int | None = None,
+         is_prefill: bool = False,
+         num_reqs_after_padding: int | None = None,
++        capture_spec_tree: bool = False,
+     ) -> "InputBatch":
+         assert 0 < num_reqs <= num_tokens
+         device = input_buffers.device
+@@ -264,6 +281,21 @@ class InputBatch:
+             has_structured_output_reqs=False,
+             prompt_lens=None,
+             max_query_len=max_query_len,
++            spec_tree_parents=(
++                None
++                if not capture_spec_tree or input_buffers.spec_tree_parents is None
++                else input_buffers.spec_tree_parents[:num_reqs_after_padding]
++            ),
++            spec_tree_depths=(
++                None
++                if not capture_spec_tree or input_buffers.spec_tree_depths is None
++                else input_buffers.spec_tree_depths[:num_reqs_after_padding]
++            ),
++            spec_tree_anc_masks=(
++                None
++                if not capture_spec_tree or input_buffers.spec_tree_anc_masks is None
++                else input_buffers.spec_tree_anc_masks[:num_reqs_after_padding]
++            ),
+         )
+ 
+ 
+@@ -454,6 +486,164 @@ def prepare_pos_seq_lens(
+     )
+ 
+ 
++UNUSED_TREE_PARENT = -2
++MAX_SPEC_TREE_SIZE = 63
++
++
++@triton.jit
++def _apply_spec_tree_kernel(
++    parents_ptr,
++    parents_stride,
++    out_parents_ptr,
++    out_parents_stride,
++    out_depths_ptr,
++    out_depths_stride,
++    out_anc_masks_ptr,
++    out_anc_masks_stride,
++    pos_ptr,
++    idx_mapping_ptr,
++    query_start_loc_ptr,
++    cu_num_logits_ptr,
++    num_reqs,
++    TREE_SIZE: tl.constexpr,
++    PADDED_TREE_SIZE: tl.constexpr,
++    UNUSED_PARENT: tl.constexpr = -2,
++):
++    batch_idx = tl.program_id(0)
++    row_block = tl.arange(0, PADDED_TREE_SIZE)
++    real = batch_idx < num_reqs
++    num_rows = tl.load(cu_num_logits_ptr + batch_idx + 1, mask=real, other=0) - tl.load(
++        cu_num_logits_ptr + batch_idx, mask=real, other=0
++    )
++    req_state_idx = tl.load(idx_mapping_ptr + batch_idx, mask=real, other=0)
++    raw_parents = tl.load(
++        parents_ptr + req_state_idx * parents_stride + row_block,
++        mask=real & (row_block < TREE_SIZE),
++        other=0,
++    )
++    in_verify = (row_block > 0) & (row_block < num_rows)
++    is_unused = in_verify & (raw_parents == UNUSED_PARENT)
++    # Preserve -2 unused sparse-tree slots so they can never match during verify.
++    # Rows past the verify, and any other invalid parent, fall back to a chain.
++    parents = tl.where(
++        in_verify & (raw_parents >= 0) & (raw_parents < row_block),
++        raw_parents,
++        tl.where(is_unused, UNUSED_PARENT, row_block - 1),
++    )
++    tl.store(
++        out_parents_ptr + batch_idx * out_parents_stride + row_block,
++        parents,
++        mask=row_block < TREE_SIZE,
++    )
++    depth = tl.zeros([PADDED_TREE_SIZE], dtype=tl.int32)
++    anc_mask = tl.where(
++        row_block == 0,
++        tl.full([PADDED_TREE_SIZE], 1, dtype=tl.int64),
++        tl.zeros([PADDED_TREE_SIZE], dtype=tl.int64),
++    )
++    one_i64 = tl.full([], 1, dtype=tl.int64)
++    for i in range(1, TREE_SIZE):
++        parent = tl.sum(tl.where(row_block == i, parents, 0))
++        unused_i = parent == UNUSED_PARENT
++        parent_depth = tl.sum(tl.where(row_block == parent, depth, 0))
++        parent_anc = tl.sum(tl.where(row_block == parent, anc_mask, 0))
++        depth_i = tl.where(unused_i, 1, parent_depth + 1)
++        anc_i = tl.where(unused_i, one_i64, parent_anc) | (one_i64 << i)
++        depth = tl.where(row_block == i, depth_i, depth)
++        anc_mask = tl.where(row_block == i, anc_i, anc_mask)
++    tl.store(
++        out_depths_ptr + batch_idx * out_depths_stride + row_block,
++        depth,
++        mask=row_block < TREE_SIZE,
++    )
++    tl.store(
++        out_anc_masks_ptr + batch_idx * out_anc_masks_stride + row_block,
++        anc_mask,
++        mask=row_block < TREE_SIZE,
++    )
++    if num_rows > 1:
++        token_idx = tl.load(query_start_loc_ptr + batch_idx + 1) - num_rows + row_block
++        mask = (row_block > 0) & (row_block < num_rows)
++        pos = tl.load(pos_ptr + token_idx, mask=mask)
++        tl.store(pos_ptr + token_idx, pos + depth - row_block, mask=mask)
++
++
++class SpecTreeInputs:
++    """Tree verify inputs of a speculator that drafts trees: each step, its
++    per-request parent table (`BaseSpeculator.spec_tree_parents`) gathered
++    into persistent batch-order buffers along with precomputed logical depths
++    and ancestor bitmasks, and each verify row's position moved from
++    `context + row` to `context + depth`. Slot mappings stay those of a chain,
++    so a tree takes the KV slots of a chain with as many rows."""
++
++    def __init__(self, parents_by_req: torch.Tensor, input_buffers: InputBuffers):
++        self.parents_by_req = parents_by_req
++        tree_size = parents_by_req.shape[1]
++        if tree_size > MAX_SPEC_TREE_SIZE:
++            raise ValueError(
++                f"Tree speculative decoding supports at most {MAX_SPEC_TREE_SIZE} "
++                f"verify rows, got {tree_size}."
++            )
++        device = parents_by_req.device
++        max_reqs = input_buffers.max_num_reqs
++        chain_p = torch.arange(-1, tree_size - 1, dtype=torch.int32, device=device)
++        chain_d = torch.arange(tree_size, dtype=torch.int32, device=device)
++        chain_m = torch.tensor(
++            [(1 << (i + 1)) - 1 for i in range(tree_size)],
++            dtype=torch.int64,
++            device=device,
++        )
++        self.chain_parents = chain_p.expand(max_reqs, -1).contiguous()
++        self.chain_depths = chain_d.expand(max_reqs, -1).contiguous()
++        self.chain_anc_masks = chain_m.expand(max_reqs, -1).contiguous()
++        # Keep constant GPU addresses across CUDA graph capture and replay.
++        self.parents = self.chain_parents.clone()
++        self.depths = self.chain_depths.clone()
++        self.anc_masks = self.chain_anc_masks.clone()
++        input_buffers.spec_tree_parents = self.parents
++        input_buffers.spec_tree_depths = self.depths
++        input_buffers.spec_tree_anc_masks = self.anc_masks
++
++    def apply(self, input_batch: InputBatch, dummy: bool) -> None:
++        """Populate tree metadata buffers on `input_batch`. Must run after
++        slot mappings are computed from the chain positions."""
++        if not dummy and input_batch.num_draft_tokens == 0:
++            return
++        if dummy and input_batch.spec_tree_parents is None:
++            return
++
++        num_reqs_padded = input_batch.num_reqs_after_padding
++        if dummy:
++            self.parents[:num_reqs_padded].copy_(self.chain_parents[:num_reqs_padded])
++            self.depths[:num_reqs_padded].copy_(self.chain_depths[:num_reqs_padded])
++            self.anc_masks[:num_reqs_padded].copy_(
++                self.chain_anc_masks[:num_reqs_padded]
++            )
++        else:
++            tree_size = self.parents.shape[1]
++            _apply_spec_tree_kernel[(num_reqs_padded,)](
++                self.parents_by_req,
++                self.parents_by_req.stride(0),
++                self.parents,
++                self.parents.stride(0),
++                self.depths,
++                self.depths.stride(0),
++                self.anc_masks,
++                self.anc_masks.stride(0),
++                input_batch.positions,
++                input_batch.idx_mapping,
++                input_batch.query_start_loc,
++                input_batch.cu_num_logits,
++                input_batch.num_reqs,
++                TREE_SIZE=tree_size,
++                PADDED_TREE_SIZE=triton.next_power_of_2(tree_size),
++                num_warps=1,
++            )
++        input_batch.spec_tree_parents = self.parents[:num_reqs_padded]
++        input_batch.spec_tree_depths = self.depths[:num_reqs_padded]
++        input_batch.spec_tree_anc_masks = self.anc_masks[:num_reqs_padded]
++
++
+ @triton.jit
+ def _combine_sampled_and_draft_tokens_kernel(
+     input_ids_ptr,
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index d383c9b..1d56340 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -122,6 +122,7 @@ from vllm.v1.worker.gpu.async_utils import (
+ from vllm.v1.worker.gpu.attn_utils import (
+     FastPrefillHelper,
+     build_slot_mappings_by_layer,
++    check_spec_tree_support,
+     get_kv_cache_layer_configs,
+     init_attn_backend,
+     init_kv_cache,
+@@ -149,6 +150,7 @@ from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
+ from vllm.v1.worker.gpu.input_batch import (
+     InputBatch,
+     InputBuffers,
++    SpecTreeInputs,
+     combine_sampled_and_draft_tokens,
+     expand_idx_mapping,
+     post_update,
+@@ -202,6 +204,9 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+     get_max_chunk_logits,
+ )
+ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
++from vllm.v1.worker.gpu.spec_decode.tree_rejection_sampler import (
++    TreeRejectionSampler,
++)
+ from vllm.v1.worker.gpu.spec_decode.utils import (
+     DraftTokensHandler,
+     get_drafter_hidden_states,
+@@ -386,7 +391,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         # Samplers and decode_query_len created in load_model() after
+         # model_state exists (num_new_sampled_tokens_per_step from ModelState).
+         self.sampler: Sampler | None = None
+-        self.rejection_sampler: RejectionSampler | None = None
++        self.rejection_sampler: RejectionSampler | TreeRejectionSampler | None = None
++        self.spec_tree: SpecTreeInputs | None = None
+         self.batch_sharder: BatchSharder | None = None
+         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
+         self.structured_outputs_worker: StructuredOutputsWorker | None = None
+@@ -485,6 +491,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                             load_dummy_weights,
+                         )
+                     self.speculator.free_unused_weights(self.model)
++                    if self.speculator.spec_tree_parents is not None:
++                        if not self.speculative_config.speculator_config.drafts_trees:
++                            raise ValueError(
++                                "A speculator that drafts trees needs a "
++                                "SpeculatorConfig with drafts_trees = True."
++                            )
++                        self.spec_tree = SpecTreeInputs(
++                            self.speculator.spec_tree_parents, self.input_buffers
++                        )
+         time_after_load = time.perf_counter()
+ 
+         self.model_memory_usage = m.consumed_memory
+@@ -592,8 +607,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     **sampler_kwargs,
+                 )
+             custom = self.model_state.custom_sampler(self.sampler)
+-
+-            if custom:
++            if self.spec_tree is not None:
++                if custom or custom_logits_processors:
++                    raise ValueError(
++                        "Tree speculative decoding does not support a model-specific "
++                        "sampler or custom logits processors."
++                    )
++                self.rejection_sampler = TreeRejectionSampler(
++                    self.sampler,
++                    self.max_num_reqs,
++                    self.spec_tree.parents.shape[1],
++                    self.device,
++                )
++            elif custom:
+                 assert draft_logits is None or draft_logits.row_mapping is None, (
+                     "A custom rejection sampler cannot read batch-sharded draft logits"
+                 )
+@@ -871,6 +897,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.compilation_config.cudagraph_mode,
+                 piecewise_capture_available=piecewise_capture_available,
+             )
++        if (
++            self.spec_tree is not None
++            and self.compilation_config.cudagraph_mode == CUDAGraphMode.FULL
++        ):
++            # A token-count keyed graph cannot choose between prefill and tree attention.
++            self.compilation_config.cudagraph_mode = (
++                CUDAGraphMode.FULL_AND_PIECEWISE
++                if piecewise_capture_available
++                else CUDAGraphMode.FULL_DECODE_ONLY
++            )
+         cudagraph_mode = self.compilation_config.resolve_cudagraph_mode_and_sizes(
+             attn_cg_support.min_cg_support,
+             attn_cg_support.min_cg_attn_backend,
+@@ -896,6 +932,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.cudagraph_manager, self.max_num_tokens
+             )
+         check_attention_cp_compatibility(self.vllm_config, target_attn_layer_names)
++        if self.spec_tree is not None:
++            check_spec_tree_support(self.attn_groups, target_attn_layer_names)
+         if isinstance(self.speculator, DraftModelSpeculator):
+             # HACK(woosuk)
+             self.speculator.set_attn(
+@@ -2149,6 +2187,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 # fresh prefills so each rank profiles its own token shard.
+                 is_prefill=partition_profile,
+                 num_reqs_after_padding=batch_desc.num_reqs,
++                capture_spec_tree=(
++                    batch_desc.cg_mode == CUDAGraphMode.FULL
++                    and (batch_desc.uniform_token_count or 0) > 1
++                ),
+             )
+             if randomize_inputs:
+                 # All-zero input_ids route every token to the same experts.
+@@ -2183,6 +2225,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                         input_block_tables=block_tables,
+                     )
+ 
++        if self.spec_tree is not None:
++            self.spec_tree.apply(input_batch, dummy_run)
++
+         if self.dcp_size > 1 and not (dummy_run and skip_attn_for_dummy_run):
+             input_buffers = self.input_buffers
+             if self.pcp_manager is not None:
+@@ -2584,6 +2629,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 input_batch, draft_lookahead=1
+             )
+ 
++        if self.spec_tree is not None:
++            assert self.speculator is not None
++            self.speculator.commit_spec_tree(input_batch, num_sampled)
++
+         # Postprocess results and update request states.
+         # NOTE: This is intentionally done after creating the AsyncOutput,
+         # ensuring that `copy_event` is recorded before calling postprocess.
+diff --git a/vllm/v1/worker/gpu/model_states/default.py b/vllm/v1/worker/gpu/model_states/default.py
+index 8440246..be7814a 100644
+--- a/vllm/v1/worker/gpu/model_states/default.py
++++ b/vllm/v1/worker/gpu/model_states/default.py
+@@ -305,6 +305,9 @@ class DefaultModelState(ModelState):
+             mm_req_doc_ranges=req_doc_ranges,
+             for_cudagraph_capture=for_capture,
+             rswa_prefix_lens=input_batch.prompt_lens,
++            spec_tree_parents=input_batch.spec_tree_parents,
++            spec_tree_depths=input_batch.spec_tree_depths,
++            spec_tree_anc_masks=input_batch.spec_tree_anc_masks,
+             req_idx=input_batch.idx_mapping_np,
+             pcp_partitioned=input_batch.pcp is not None,
+             ubatch_idx=ubatch_idx,
+diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+index 68402d6..0b52e28 100644
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -365,6 +365,9 @@ class MambaHybridModelState(DefaultModelState):
+             model_specific_attn_metadata=mamba_attn_metadata,
+             for_cudagraph_capture=for_capture,
+             rswa_prefix_lens=input_batch.prompt_lens,
++            spec_tree_parents=input_batch.spec_tree_parents,
++            spec_tree_depths=input_batch.spec_tree_depths,
++            spec_tree_anc_masks=input_batch.spec_tree_anc_masks,
+             pcp_partitioned=input_batch.pcp is not None,
+         )
+         if self._use_replayssm_trackers:
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/config.py b/vllm/v1/worker/gpu/spec_decode/dflash2/config.py
+index c117744..5a2a3d7 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/config.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/config.py
+@@ -1,10 +1,57 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from typing import TYPE_CHECKING
++
+ from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
+ 
++if TYPE_CHECKING:
++    from vllm.config import SpeculativeConfig
++    from vllm.v1.worker.gpu.spec_decode.speculator_config import SpeculatorConfig
++
+ 
+ class DFlash2SpeculatorConfig(DFlashSpeculatorConfig):
+     speculator_class = (
+         "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator"
+     )
+     supports_watermarking = True
++    supported_options = DFlashSpeculatorConfig.supported_options | frozenset(
++        {
++            "dflash2_selector",
++            "dflash2_tau",
++            "dflash2_beta0",
++            "dflash2_beta_deep",
++            "dflash2_gamma",
++        }
++    )
++
++    @classmethod
++    def specialize(cls, spec: "SpeculativeConfig") -> type["SpeculatorConfig"]:
++        if cls is DFlash2SpeculatorConfig and spec.dflash2_selector == "tree":
++            return DFlash2TreeSpeculatorConfig
++        return cls
++
++    @classmethod
++    def apply_options(cls, spec: "SpeculativeConfig") -> None:
++        if spec.dflash2_selector != "tree" and (
++            spec.dflash2_tau is not None or spec.dflash2_gamma is not None
++        ):
++            raise ValueError(
++                "dflash2_tau and dflash2_gamma require dflash2_selector='tree'."
++            )
++
++
++class DFlash2TreeSpeculatorConfig(DFlash2SpeculatorConfig):
++    speculator_class = (
++        "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2TreeSpeculator"
++    )
++    drafts_trees = True
++    supports_watermarking = False
++
++    @classmethod
++    def apply_options(cls, spec: "SpeculativeConfig") -> None:
++        num_spec = spec.num_speculative_tokens
++        if num_spec is None or not (1 <= num_spec <= 62):
++            raise ValueError(
++                "dflash2_selector='tree' requires num_speculative_tokens in "
++                f"[1, 62], got {num_spec}."
++            )
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+index 807daf5..6b29d7f 100644
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+@@ -4,18 +4,31 @@
+ from typing import Any
+ 
+ import torch
++from torch import nn
+ 
+-from vllm.config import VllmConfig
++from vllm.config import VllmConfig, get_layers_from_vllm_config
+ from vllm.config.compilation import CUDAGraphMode
++from vllm.logger import init_logger
++from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+ from vllm.triton_utils import tl, triton
++from vllm.v1.kv_cache_interface import AttentionSpec, MultiComponentSpec
+ from vllm.v1.watermarking.spec_decode import DraftWatermarker
++from vllm.v1.worker.gpu.input_batch import InputBatch
+ from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
+ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
++from vllm.v1.worker.gpu.spec_decode.dflash2.tree_builder import CalibratedTreeBuilder
++from vllm.v1.worker.gpu.spec_decode.dflash2.tree_commit import (
++    PagedKVCommit,
++    compact_tree_taps_and_positions,
++    restore_chain_positions,
++)
+ from vllm.v1.worker.gpu.spec_decode.draft_logits import (
+     DraftLogitsCache,
+     draft_logits_row,
+ )
+ 
++logger = init_logger(__name__)
++
+ 
+ @triton.jit
+ def _selector_walk_kernel(
+@@ -215,6 +228,11 @@ class DFlash2Speculator(DFlashSpeculator):
+         super().__init__(vllm_config, device)
+         draft_config = self.draft_model_config.hf_config.dflash_config
+         self.top_k = int(draft_config[self._candidate_top_k_key])
++        spec_cfg = getattr(self, "speculative_config", None)
++        beta0 = getattr(spec_cfg, "dflash2_beta0", None)
++        beta_deep = getattr(spec_cfg, "dflash2_beta_deep", None)
++        self.beta0 = 1.0 if beta0 is None else float(beta0)
++        self.beta_deep = 1.0 if beta_deep is None else float(beta_deep)
+         self.candidate_sampler = CandidateSampler(
+             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
+         )
+@@ -299,5 +317,197 @@ class DFlash2Speculator(DFlashSpeculator):
+             : num_reqs * self.num_query_per_req : self.num_query_per_req
+         ]
+         return self.model.model.candidate_selector(
+-            candidate_ids, unary_logits, hidden_states, anchor_token_ids
++            candidate_ids,
++            unary_logits,
++            hidden_states,
++            anchor_token_ids,
++            beta0=self.beta0,
++            beta_deep=self.beta_deep,
++        )
++
++
++class DFlash2TreeSpeculator(DFlash2Speculator):
++    """Calibrated DFlash-2 best-first tree speculator (Tree-16 by default)."""
++
++    _speculator_name = "DFlash2Tree"
++
++    def __init__(self, vllm_config: VllmConfig, device: torch.device):
++        super().__init__(vllm_config, device)
++        spec_cfg = getattr(self, "speculative_config", None)
++        beta0 = getattr(spec_cfg, "dflash2_beta0", None)
++        beta_deep = getattr(spec_cfg, "dflash2_beta_deep", None)
++        tau = getattr(spec_cfg, "dflash2_tau", None)
++        gamma = getattr(spec_cfg, "dflash2_gamma", None)
++        self.beta0 = 0.5 if beta0 is None else float(beta0)
++        self.beta_deep = 0.5 if beta_deep is None else float(beta_deep)
++        self.tau = 1.5 if tau is None else float(tau)
++        self.gamma = 1.0 if gamma is None else float(gamma)
++        if self.use_draft_logits:
++            logger.warning_once(
++                "DFlash2Tree verifies trees by target sample-and-match and "
++                "ignores draft logits; disabling draft logits caching."
++            )
++            self.use_draft_logits = False
++        tree_size = self.num_speculative_steps + 1
++        self.chain_parents = torch.arange(
++            -1, tree_size - 1, dtype=torch.int32, device=device
++        )
++        self.spec_tree_parents = self.chain_parents.expand(
++            self.max_num_reqs, -1
++        ).contiguous()
++        self.tree_builder = CalibratedTreeBuilder(
++            self.max_num_reqs,
++            self.num_speculative_steps,
++            self.top_k,
++            self.vocab_size,
++            device,
++        )
++        self.target_layers: dict[str, nn.Module] = {}
++        self.kv_commit: PagedKVCommit | None = None
++
++    def add_request(self, req_index: int, new_req_data: Any) -> None:
++        super().add_request(req_index, new_req_data)
++        self.spec_tree_parents[req_index] = self.chain_parents
++
++    def load_model(self, target_model: nn.Module) -> None:
++        super().load_model(target_model)
++        all_attn_layers = get_layers_from_vllm_config(
++            self.vllm_config,
++            AttentionLayerBase,  # type: ignore[type-abstract]
++        )
++        self.target_layers = {
++            name: layer
++            for name, layer in all_attn_layers.items()
++            if name not in self.draft_attn_layer_names
++        }
++
++    def _bind_commits(self) -> None:
++        caches: list[torch.Tensor] = []
++        slot_mappings: list[torch.Tensor] = []
++        for gid, group in enumerate(self.kv_cache_config.kv_cache_groups):
++            for name in group.layer_names:
++                layer = self.target_layers.get(name)
++                if layer is None:
++                    continue
++                if getattr(layer, "kv_sharing_target_layer_name", None):
++                    continue
++                spec = group.kv_cache_specs[name]
++                kv = layer.kv_cache
++                if isinstance(spec, MultiComponentSpec):
++                    from vllm.v1.attention.backends.flashinfer import NVFP4AttentionSpec
++
++                    if not isinstance(spec, NVFP4AttentionSpec):
++                        raise ValueError(
++                            f"DFlash2Tree has no tree commit for {type(spec).__name__}."
++                        )
++                    # Kernel block splitting can change the physical page width.
++                    page_spec = NVFP4AttentionSpec(
++                        block_size=kv.shape[2],
++                        num_kv_heads=spec.num_kv_heads,
++                        head_size=spec.head_size,
++                        dtype=torch.uint8,
++                    )
++                    views = tuple(page_spec.split(kv).values())
++                elif isinstance(spec, AttentionSpec):
++                    views = (kv,)
++                else:
++                    raise ValueError(
++                        f"DFlash2Tree has no tree commit for layer {name} "
++                        f"({type(spec).__name__})."
++                    )
++                caches.extend(views)
++                slot_mappings.extend([self.block_tables.slot_mappings[gid]] * len(views))
++        self.kv_commit = PagedKVCommit(
++            caches, slot_mappings, self.num_speculative_steps + 1
++        )
++
++    def commit_spec_tree(
++        self, input_batch: InputBatch, num_sampled: torch.Tensor
++    ) -> None:
++        path = input_batch.spec_tree_path
++        if path is None:
++            return
++        if self.kv_commit is None:
++            self._bind_commits()
++        assert self.kv_commit is not None
++        self.kv_commit(
++            path, num_sampled, input_batch.query_start_loc, input_batch.num_reqs
++        )
++
++    @torch.inference_mode()
++    def propose(
++        self,
++        input_batch: InputBatch,
++        attn_metadata: dict[str, Any],
++        slot_mappings: dict[str, torch.Tensor],
++        last_hidden_states: torch.Tensor,
++        aux_hidden_states: list[torch.Tensor] | None,
++        num_sampled: torch.Tensor,
++        *args: Any,
++        dummy_run: bool = False,
++        **kwargs: Any,
++    ) -> torch.Tensor:
++        if not dummy_run:
++            path = input_batch.spec_tree_path
++            if path is not None:
++                taps = aux_hidden_states if aux_hidden_states else [last_hidden_states]
++                compact_tree_taps_and_positions(
++                    taps,
++                    input_batch.positions,
++                    path,
++                    num_sampled,
++                    input_batch.query_start_loc,
++                    input_batch.cu_num_logits,
++                    input_batch.num_reqs,
++                )
++            elif input_batch.num_draft_tokens > 0:
++                restore_chain_positions(
++                    input_batch.positions,
++                    input_batch.query_start_loc,
++                    input_batch.cu_num_logits,
++                    input_batch.num_reqs,
++                    self.num_speculative_steps + 1,
++                )
++        return super().propose(
++            input_batch,
++            attn_metadata,
++            slot_mappings,
++            last_hidden_states,
++            aux_hidden_states,
++            num_sampled,
++            *args,
++            dummy_run=dummy_run,
++            **kwargs,
++        )
++
++    def _generate_draft(
++        self,
++        num_reqs: int,
++        num_tokens_padded: int,
++        attn_metadata: dict[str, Any] | None,
++        slot_mappings: dict[str, torch.Tensor] | None,
++        num_tokens_across_dp: torch.Tensor | None,
++        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
++    ) -> None:
++        model_output = self._run_model(
++            num_tokens_padded,
++            attn_metadata,
++            slot_mappings,
++            num_tokens_across_dp,
++            cudagraph_runtime_mode,
++        )
++        candidate_ids, scores = self._prepare_candidates(model_output, num_reqs)
++        anchor_token_ids = self.input_buffers.input_ids[
++            : num_reqs * self.num_query_per_req : self.num_query_per_req
++        ]
++        self.tree_builder.build(
++            candidate_ids,
++            scores,
++            anchor_token_ids,
++            self.sample_idx_mapping,
++            self.draft_tokens,
++            self.spec_tree_parents,
++            num_reqs=num_reqs,
++            tau=self.tau,
++            gamma=self.gamma,
+         )
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/tree_builder.py b/vllm/v1/worker/gpu/spec_decode/dflash2/tree_builder.py
+new file mode 100644
+index 0000000..10e6e08
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/tree_builder.py
+@@ -0,0 +1,388 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Calibrated best-first draft tree builder for DFlash-2 speculation.
++
++Builds a probability-optimal tree (Tree-16 by default for 15 speculative
++tokens) directly on GPU using Triton with zero host synchronization so draft
++proposal stays inside FULL CUDA graphs.
++"""
++
++from __future__ import annotations
++
++import math
++from collections.abc import Sequence
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++UNUSED_TREE_PARENT = -2
++MAX_TREE_SIZE = 63
++MAX_SELECTOR_TOP_K = 63
++
++
++@triton.jit
++def _dflash2_softmax_lattice_kernel(
++    scores_ptr,
++    candidate_ptr,
++    prob_lattice_ptr,
++    vocab_size,
++    inv_tau,
++    NUM_STEPS: tl.constexpr,
++    TOP_K: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++):
++    pos = tl.program_id(0)
++    step = pos % NUM_STEPS
++    p_offs = tl.arange(0, BLOCK_K)[:, None]
++    c_offs = tl.arange(0, BLOCK_K)[None, :]
++    c_mask = c_offs < TOP_K
++    p_mask = (p_offs < TOP_K) & ((step > 0) | (p_offs == 0))
++
++    cand_ids = tl.load(candidate_ptr + pos * TOP_K + c_offs, mask=c_mask, other=-1)
++    cand_ok = c_mask & (cand_ids >= 0) & (cand_ids < vocab_size)
++
++    score_offs = (pos * TOP_K + p_offs) * TOP_K + c_offs
++    raw = tl.load(
++        scores_ptr + score_offs,
++        mask=p_mask & c_mask,
++        other=float("-inf"),
++    ).to(tl.float32)
++    is_finite = (raw == raw) & (tl.abs(raw) < float("inf"))
++    ok = p_mask & cand_ok & is_finite
++
++    z = tl.where(ok, raw * inv_tau, float("-inf"))
++    mx = tl.max(z, axis=1)
++    valid_any = tl.sum(ok.to(tl.int32), axis=1) > 0
++    safe_mx = tl.where(valid_any, mx, 0.0)
++    exps = tl.where(ok, tl.exp(z - safe_mx[:, None]), 0.0)
++    row_sum = tl.sum(exps, axis=1)
++    inv_sum = tl.where(row_sum > 0.0, 1.0 / row_sum, 0.0)
++    # Mark invalid entries with -1.0 so valid underflowed 0.0 remains eligible.
++    probs = tl.where(ok, exps * inv_sum[:, None], -1.0)
++    tl.store(prob_lattice_ptr + score_offs, probs, mask=p_mask & c_mask)
++
++
++@triton.jit
++def _dflash2_select_tree_kernel(
++    prob_lattice_ptr,
++    candidate_ptr,
++    anchor_ptr,
++    req_state_ptr,
++    draft_tokens_ptr,
++    draft_stride,
++    spec_tree_parents_ptr,
++    parents_stride,
++    anchor_stride,
++    vocab_size,
++    gamma,
++    NUM_STEPS: tl.constexpr,
++    TREE_SIZE: tl.constexpr,
++    TOP_K: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++    UNUSED_PARENT: tl.constexpr = -2,
++):
++    req = tl.program_id(0)
++    req_state = tl.load(req_state_ptr + req * NUM_STEPS)
++    if req_state < 0:
++        # Inert CUDA graph padding row: leave request-state parents untouched.
++        return
++
++    anchor_raw = tl.load(anchor_ptr + req * anchor_stride).to(tl.int32)
++    safe_anchor = tl.where((anchor_raw >= 0) & (anchor_raw < vocab_size), anchor_raw, 0)
++
++    t_offs = tl.arange(0, BLOCK_T)
++    k_offs = tl.arange(0, BLOCK_K)
++    k_mask = k_offs < TOP_K
++
++    node_token = tl.where(t_offs == 0, safe_anchor, 0).to(tl.int32)
++    node_parent = tl.where(t_offs == 0, -1, UNUSED_PARENT).to(tl.int32)
++    node_depth = tl.where(t_offs == 0, 0, 1).to(tl.int32)
++    node_prob = tl.where(t_offs == 0, 1.0, 0.0).to(tl.float32)
++    node_cand = tl.full([BLOCK_T], -1, dtype=tl.int32)
++    node_expanded = tl.zeros([BLOCK_T], dtype=tl.int64)
++
++    for step in range(1, TREE_SIZE):
++        best_found = tl.full([], 0, dtype=tl.int32)
++        best_score = tl.full([], -1.0, dtype=tl.float32)
++        best_u = tl.full([], 0, dtype=tl.int32)
++        best_c = tl.full([], 0, dtype=tl.int32)
++        best_id = tl.full([], 0, dtype=tl.int32)
++
++        for u in range(0, step):
++            u_mask = t_offs == u
++            u_parent = tl.sum(tl.where(u_mask, node_parent, 0))
++            d = tl.sum(tl.where(u_mask, node_depth, 0))
++            np_u = tl.sum(tl.where(u_mask, node_prob, 0.0))
++            pc = tl.sum(tl.where(u_mask, node_cand, 0))
++            exp_u = tl.sum(tl.where(u_mask, node_expanded, 0))
++
++            active = (u_parent != UNUSED_PARENT) & (d < NUM_STEPS)
++            row_idx = (req * NUM_STEPS + d) * TOP_K
++            cand_ids = tl.load(
++                candidate_ptr + row_idx + k_offs,
++                mask=k_mask & active,
++                other=-1,
++            ).to(tl.int32)
++            pred_row = tl.where(d == 0, 0, pc)
++            prob_base = ((req * NUM_STEPS + d) * TOP_K + pred_row) * TOP_K
++            trans = tl.load(
++                prob_lattice_ptr + prob_base + k_offs,
++                mask=k_mask & active,
++                other=-1.0,
++            )
++            not_exp = ((exp_u >> k_offs.to(tl.int64)) & 1) == 0
++            valid_c = (
++                k_mask
++                & active
++                & not_exp
++                & (trans >= 0.0)
++                & (cand_ids >= 0)
++                & (cand_ids < vocab_size)
++            )
++            sc = tl.where(valid_c, np_u * trans * gamma, -1.0)
++            u_max = tl.max(sc, axis=0)
++            # Break ties within a parent by lowest token ID, and across
++            # parents by smaller parent index (strict > while u ascends).
++            is_tie = valid_c & (sc == u_max) & (u_max >= 0.0)
++            u_best_id = tl.min(tl.where(is_tie, cand_ids, 2147483647), axis=0)
++            u_best_c = tl.min(
++                tl.where(is_tie & (cand_ids == u_best_id), k_offs, BLOCK_K),
++                axis=0,
++            )
++            take = (u_max >= 0.0) & ((best_found == 0) | (u_max > best_score))
++            best_found = tl.where(take, 1, best_found)
++            best_score = tl.where(take, u_max, best_score)
++            best_u = tl.where(take, u, best_u)
++            best_c = tl.where(take, u_best_c, best_c)
++            best_id = tl.where(take, u_best_id, best_id)
++
++        if best_found != 0:
++            parent_d = tl.sum(tl.where(t_offs == best_u, node_depth, 0))
++            step_mask = t_offs == step
++            node_token = tl.where(step_mask, best_id, node_token)
++            node_parent = tl.where(step_mask, best_u, node_parent)
++            node_depth = tl.where(step_mask, parent_d + 1, node_depth)
++            node_prob = tl.where(step_mask, best_score, node_prob)
++            node_cand = tl.where(step_mask, best_c, node_cand)
++            bit_c = tl.full([], 1, dtype=tl.int64) << best_c.to(tl.int64)
++            node_expanded = tl.where(
++                t_offs == best_u, node_expanded | bit_c, node_expanded
++            )
++
++    draft_mask = (t_offs >= 1) & (t_offs < TREE_SIZE)
++    tl.store(
++        draft_tokens_ptr + req * draft_stride + (t_offs - 1),
++        node_token.to(tl.int64),
++        mask=draft_mask,
++    )
++    tl.store(
++        spec_tree_parents_ptr + req_state * parents_stride + t_offs,
++        node_parent,
++        mask=t_offs < TREE_SIZE,
++    )
++
++
++class CalibratedTreeBuilder:
++    """Persistent GPU workspace for calibrated DFlash-2 best-first trees."""
++
++    def __init__(
++        self,
++        max_num_reqs: int,
++        num_steps: int,
++        top_k: int,
++        vocab_size: int,
++        device: torch.device,
++    ) -> None:
++        tree_size = num_steps + 1
++        if tree_size > MAX_TREE_SIZE:
++            raise ValueError(
++                f"DFlash-2 tree builder supports at most {MAX_TREE_SIZE} nodes, "
++                f"got {tree_size}."
++            )
++        if top_k > MAX_SELECTOR_TOP_K:
++            raise ValueError(
++                f"DFlash-2 tree builder supports selector_top_k <= "
++                f"{MAX_SELECTOR_TOP_K}, got {top_k}."
++            )
++        self.num_steps = num_steps
++        self.tree_size = tree_size
++        self.top_k = top_k
++        self.vocab_size = vocab_size
++        self.prob_lattice = torch.empty(
++            (max_num_reqs, num_steps, top_k, top_k),
++            dtype=torch.float32,
++            device=device,
++        )
++
++    def build(
++        self,
++        candidate_ids: torch.Tensor,
++        scores: torch.Tensor,
++        anchor_token_ids: torch.Tensor,
++        req_state_mapping: torch.Tensor,
++        draft_tokens: torch.Tensor,
++        spec_tree_parents: torch.Tensor,
++        num_reqs: int,
++        tau: float = 1.5,
++        gamma: float = 1.0,
++    ) -> None:
++        """Build calibrated best-first draft trees and write tokens and parents.
++
++        Args:
++            candidate_ids: `[num_reqs, num_steps, top_k]` int candidate IDs.
++            scores: `[num_reqs, num_steps, top_k, top_k]` calibrated scores.
++            anchor_token_ids: `[num_reqs]` (possibly strided) anchor tokens.
++            req_state_mapping: Flattened `[>= num_reqs * num_steps]` mapping
++                whose negative entries mark inert CUDA graph padding rows.
++            draft_tokens: `[max_num_reqs, num_steps]` int64 output buffer.
++            spec_tree_parents: `[max_num_reqs, num_steps + 1]` int32 buffer
++                indexed by request-state slot.
++            num_reqs: Number of batch rows to process.
++            tau: Softmax calibration temperature (clamped to `[0.1, 10.0]`).
++            gamma: Depth expansion factor (clamped to `[0.1, 1.0]`).
++
++        """
++        if num_reqs == 0:
++            return
++        clamped_tau = max(0.1, min(10.0, float(tau)))
++        clamped_gamma = max(0.1, min(1.0, float(gamma)))
++        block_k = max(16, triton.next_power_of_2(self.top_k))
++        block_t = max(16, triton.next_power_of_2(self.tree_size))
++        cands = candidate_ids.contiguous()
++        sc = scores.contiguous()
++
++        _dflash2_softmax_lattice_kernel[(num_reqs * self.num_steps,)](
++            sc,
++            cands,
++            self.prob_lattice,
++            self.vocab_size,
++            1.0 / clamped_tau,
++            NUM_STEPS=self.num_steps,
++            TOP_K=self.top_k,
++            BLOCK_K=block_k,
++            num_warps=4,
++        )
++        _dflash2_select_tree_kernel[(num_reqs,)](
++            self.prob_lattice,
++            cands,
++            anchor_token_ids,
++            req_state_mapping,
++            draft_tokens,
++            draft_tokens.stride(0),
++            spec_tree_parents,
++            spec_tree_parents.stride(0),
++            anchor_token_ids.stride(0),
++            self.vocab_size,
++            clamped_gamma,
++            NUM_STEPS=self.num_steps,
++            TREE_SIZE=self.tree_size,
++            TOP_K=self.top_k,
++            BLOCK_K=block_k,
++            BLOCK_T=block_t,
++            num_warps=1,
++        )
++
++
++def build_calibrated_tree_cpu(
++    candidate_ids: Sequence[Sequence[int]],
++    scores: Sequence[Sequence[Sequence[float]]],
++    anchor_id: int,
++    vocab_size: int,
++    tau: float = 1.5,
++    gamma: float = 1.0,
++) -> tuple[list[int], list[int], list[int], list[float]]:
++    """CPU reference for calibrated best-first draft tree expansion.
++
++    Matches `_dflash2_softmax_lattice_kernel` and `_dflash2_select_tree_kernel`
++    exactly.
++
++    Returns:
++        `(token_ids, parents, depths, node_probs)` each of length `steps + 1`.
++        Unused slots are padded with `parent = -2`, `depth = 1`, `token = 0`,
++        and `node_prob = 0.0`.
++
++    """
++    num_steps = len(candidate_ids)
++    tree_size = num_steps + 1
++    top_k = len(candidate_ids[0]) if num_steps else 0
++    inv_tau = 1.0 / max(0.1, min(10.0, float(tau)))
++    clamped_gamma = max(0.1, min(1.0, float(gamma)))
++    safe_anchor = anchor_id if 0 <= anchor_id < vocab_size else 0
++
++    probs: list[list[list[float]]] = []
++    for step in range(num_steps):
++        num_preds = 1 if step == 0 else top_k
++        step_rows: list[list[float]] = []
++        for p in range(num_preds):
++            row_scores = scores[step][p]
++            valid = [
++                0 <= int(candidate_ids[step][c]) < vocab_size
++                and math.isfinite(float(row_scores[c]))
++                for c in range(top_k)
++            ]
++            mx = max(
++                (float(row_scores[c]) * inv_tau for c in range(top_k) if valid[c]),
++                default=0.0,
++            )
++            exps = [
++                math.exp(float(row_scores[c]) * inv_tau - mx) if valid[c] else 0.0
++                for c in range(top_k)
++            ]
++            total = sum(exps)
++            inv_s = 1.0 / total if total > 0.0 else 0.0
++            step_rows.append(
++                [exps[c] * inv_s if valid[c] else -1.0 for c in range(top_k)]
++            )
++        probs.append(step_rows)
++
++    token_ids = [safe_anchor] + [0] * num_steps
++    parents = [-1] + [UNUSED_TREE_PARENT] * num_steps
++    depths = [0] + [1] * num_steps
++    node_probs = [1.0] + [0.0] * num_steps
++    cand_idx = [-1] * tree_size
++    expanded = [0] * tree_size
++
++    for step in range(1, tree_size):
++        best_found = False
++        best_score = -1.0
++        best_u = 0
++        best_c = 0
++        best_id = 0
++        for u in range(step):
++            if parents[u] == UNUSED_TREE_PARENT or depths[u] >= num_steps:
++                continue
++            d = depths[u]
++            pred_row = 0 if d == 0 else cand_idx[u]
++            for c in range(top_k):
++                if (expanded[u] >> c) & 1:
++                    continue
++                tr = probs[d][pred_row][c]
++                cid = int(candidate_ids[d][c])
++                if tr < 0.0 or not (0 <= cid < vocab_size):
++                    continue
++                sc = node_probs[u] * tr * clamped_gamma
++                if (
++                    not best_found
++                    or sc > best_score
++                    or (
++                        sc == best_score
++                        and (u < best_u or (u == best_u and cid < best_id))
++                    )
++                ):
++                    best_found = True
++                    best_score = sc
++                    best_u = u
++                    best_c = c
++                    best_id = cid
++        if not best_found:
++            break
++        token_ids[step] = best_id
++        parents[step] = best_u
++        depths[step] = depths[best_u] + 1
++        node_probs[step] = best_score
++        cand_idx[step] = best_c
++        expanded[best_u] |= 1 << best_c
++
++    return token_ids, parents, depths, node_probs
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/tree_commit.py b/vllm/v1/worker/gpu/spec_decode/dflash2/tree_commit.py
+new file mode 100644
+index 0000000..a4ae6a8
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/tree_commit.py
+@@ -0,0 +1,277 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Hazard-free KV and hidden-state tap compaction after tree verification.
++
++Every kernel reads accepted path lengths and row indices on device, avoiding
++any CPU/GPU synchronization during steady-state inference.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Sequence
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++_COPY_BYTES = (1, 2, 4)
++_TAP_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
++
++
++@triton.jit
++def _kv_commit_kernel(
++    cache_ptrs,
++    slot_ptrs,
++    tokens_per_block,
++    stride_block,
++    stride_head,
++    stride_tok,
++    path_ptr,
++    stride_path,
++    path_len_ptr,
++    query_start_loc_ptr,
++    NUM_HEADS: tl.constexpr,
++    DIM: tl.constexpr,
++    DIM_P: tl.constexpr,
++    C: tl.constexpr,
++    ELEMENT_BYTES: tl.constexpr,
++):
++    """Move accepted row `path[j]` KV into slot `j` in ascending depth order.
++
++    Topological ordering guarantees `path[j] >= j`, so copying in ascending
++    depth order never overwrites an unread source row.
++    """
++    if ELEMENT_BYTES == 1:
++        dtype: tl.constexpr = tl.int8
++    elif ELEMENT_BYTES == 2:
++        dtype: tl.constexpr = tl.int16
++    else:
++        dtype: tl.constexpr = tl.int32
++    cache = tl.load(cache_ptrs + tl.program_id(0)).to(tl.pointer_type(dtype))
++    slots = tl.load(slot_ptrs + tl.program_id(0)).to(tl.pointer_type(tl.int64))
++    req = tl.program_id(1)
++    depth = tl.load(path_len_ptr + req) - 1
++    last = tl.load(path_ptr + req * stride_path + tl.maximum(depth, 0))
++    if (depth < 1) | (last == depth):
++        return
++    start = tl.load(query_start_loc_ptr + req)
++    dims = tl.arange(0, DIM_P)
++    in_dim = dims < DIM
++    for j in range(1, C):
++        src_row = tl.load(path_ptr + req * stride_path + j)
++        if (j <= depth) & (src_row != j):
++            src = tl.load(slots + start + src_row)
++            dst = tl.load(slots + start + j)
++            src_base = (src // tokens_per_block) * stride_block + (
++                src % tokens_per_block
++            ) * stride_tok
++            dst_base = (dst // tokens_per_block) * stride_block + (
++                dst % tokens_per_block
++            ) * stride_tok
++            for h in range(NUM_HEADS):
++                x = tl.load(cache + src_base + h * stride_head + dims, mask=in_dim)
++                tl.store(cache + dst_base + h * stride_head + dims, x, mask=in_dim)
++
++
++class PagedKVCommit:
++    """Compacts accepted tree KV rows into chain slots per cache layout."""
++
++    def __init__(
++        self,
++        caches: Sequence[torch.Tensor],
++        slot_mappings: Sequence[torch.Tensor],
++        max_rows: int,
++    ) -> None:
++        if not caches:
++            self.groups: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
++            self.max_rows = max_rows
++            return
++        device = caches[0].device
++        by_layout: dict[tuple, list[tuple[torch.Tensor, torch.Tensor]]] = {}
++        for cache, slots in zip(caches, slot_mappings):
++            if cache.dim() != 4 or cache.stride(-1) != 1:
++                raise ValueError(
++                    f"Expected 4D contiguous-tail KV cache, got shape {cache.shape}"
++                )
++            if slots.dtype != torch.int64:
++                raise ValueError(f"Expected int64 slot mappings, got {slots.dtype}")
++            if cache.element_size() not in _COPY_BYTES:
++                raise ValueError(f"No tree KV commit support for {cache.dtype} caches")
++            key = (cache.shape[1:], cache.stride(), cache.element_size())
++            by_layout.setdefault(key, []).append((cache, slots))
++        self.groups = []
++        for pairs in by_layout.values():
++            first = pairs[0][0]
++            cache_ptrs, slot_ptrs = (
++                torch.tensor(
++                    [t.data_ptr() for t in ts], dtype=torch.int64, device=device
++                )
++                for ts in zip(*pairs)
++            )
++            self.groups.append((first, cache_ptrs, slot_ptrs))
++        self.max_rows = max_rows
++
++    def __call__(
++        self,
++        path: torch.Tensor,
++        path_len: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        num_reqs: int,
++    ) -> None:
++        if num_reqs == 0:
++            return
++        for first, cache_ptrs, slot_ptrs in self.groups:
++            _, num_heads, tokens_per_block, dim = first.shape
++            _kv_commit_kernel[(cache_ptrs.shape[0], num_reqs)](
++                cache_ptrs,
++                slot_ptrs,
++                tokens_per_block,
++                first.stride(0),
++                first.stride(1),
++                first.stride(2),
++                path,
++                path.stride(0),
++                path_len,
++                query_start_loc,
++                NUM_HEADS=num_heads,
++                DIM=dim,
++                DIM_P=triton.next_power_of_2(dim),
++                C=self.max_rows,
++                ELEMENT_BYTES=first.element_size(),
++                num_warps=4,
++            )
++
++
++@triton.jit
++def _restore_chain_positions_kernel(
++    positions_ptr,
++    query_start_loc_ptr,
++    cu_num_logits_ptr,
++    C: tl.constexpr,
++):
++    req = tl.program_id(0)
++    n = tl.load(cu_num_logits_ptr + req + 1) - tl.load(cu_num_logits_ptr + req)
++    first = tl.load(query_start_loc_ptr + req + 1) - n
++    root = tl.load(positions_ptr + first)
++    rows = tl.arange(0, C)
++    tl.store(positions_ptr + first + rows, root + rows, mask=(rows > 0) & (rows < n))
++
++
++@triton.jit
++def _compact_hidden_rows_kernel(
++    x_ptr,
++    stride_x,
++    path_ptr,
++    stride_path,
++    path_len_ptr,
++    query_start_loc_ptr,
++    hidden,
++    C: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    """In-place ascending-depth compaction for one `[num_tokens, hidden]` view."""
++    req = tl.program_id(0)
++    depth = tl.load(path_len_ptr + req) - 1
++    last = tl.load(path_ptr + req * stride_path + tl.maximum(depth, 0))
++    if (depth < 1) | (last == depth):
++        return
++    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    mask = cols < hidden
++    start = tl.load(query_start_loc_ptr + req).to(tl.int64)
++    for j in range(1, C):
++        src_row = tl.load(path_ptr + req * stride_path + j)
++        if (j <= depth) & (src_row != j):
++            x = tl.load(x_ptr + (start + src_row) * stride_x + cols, mask=mask)
++            tl.store(x_ptr + (start + j) * stride_x + cols, x, mask=mask)
++
++
++def restore_chain_positions(
++    positions: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    cu_num_logits: torch.Tensor,
++    num_reqs: int,
++    max_rows: int,
++) -> None:
++    """Restore tree verify row positions back to `root_pos + row_index`."""
++    if num_reqs == 0:
++        return
++    _restore_chain_positions_kernel[(num_reqs,)](
++        positions,
++        query_start_loc,
++        cu_num_logits,
++        C=triton.next_power_of_2(max_rows),
++        num_warps=1,
++    )
++
++
++def _view_as_contiguous_columns(tensors: Sequence[torch.Tensor]) -> torch.Tensor | None:
++    if not tensors:
++        return None
++    first = tensors[0]
++    if first.dim() != 2 or first.stride(1) != 1:
++        return None
++    width = first.shape[1]
++    if (
++        all(
++            t.shape == first.shape
++            and t.stride() == first.stride()
++            and t.dtype == first.dtype
++            and t.untyped_storage().data_ptr() == first.untyped_storage().data_ptr()
++            and t.storage_offset() == first.storage_offset() + i * width
++            for i, t in enumerate(tensors)
++        )
++        and first.stride(0) >= len(tensors) * width
++    ):
++        return first.as_strided(
++            (first.shape[0], len(tensors) * width),
++            (first.stride(0), 1),
++            first.storage_offset(),
++        )
++    return None
++
++
++def compact_tree_taps_and_positions(
++    tensors: Sequence[torch.Tensor],
++    positions: torch.Tensor,
++    path: torch.Tensor,
++    path_len: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    cu_num_logits: torch.Tensor,
++    num_reqs: int,
++) -> None:
++    """Compact accepted target hidden-state taps and restore chain positions.
++
++    When `tensors` are adjacent column slices of a single row-major buffer
++    (the common MRV2 `aux_hidden_states` layout), all slices are compacted
++    in one Triton launch with no host-to-device pointer table copy.
++    """
++    if num_reqs == 0:
++        return
++    restore_chain_positions(
++        positions, query_start_loc, cu_num_logits, num_reqs, path.shape[1]
++    )
++    if not tensors:
++        return
++    combined = _view_as_contiguous_columns(tensors)
++    targets = [combined] if combined is not None else list(tensors)
++    rows = path.shape[1]
++    for tensor in targets:
++        if tensor.stride(1) != 1 or tensor.dtype not in _TAP_DTYPES:
++            raise ValueError(
++                f"Unsupported tap tensor layout: shape={tensor.shape}, "
++                f"stride={tensor.stride()}, dtype={tensor.dtype}"
++            )
++        hidden = tensor.shape[1]
++        block = min(1024, max(16, triton.next_power_of_2(hidden)))
++        _compact_hidden_rows_kernel[(num_reqs, triton.cdiv(hidden, block))](
++            tensor,
++            tensor.stride(0),
++            path,
++            path.stride(0),
++            path_len,
++            query_start_loc,
++            hidden,
++            C=rows,
++            BLOCK=block,
++            num_warps=4,
++        )
+diff --git a/vllm/v1/worker/gpu/spec_decode/speculator.py b/vllm/v1/worker/gpu/spec_decode/speculator.py
+index 9ad81e0..5ec45ed 100644
+--- a/vllm/v1/worker/gpu/spec_decode/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator.py
+@@ -89,6 +89,13 @@ class BaseSpeculator(ABC):
+     # Draft logits for probabilistic rejection sampling, or None for
+     # greedy-draft verification and for speculators without a draft model.
+     draft_logits: DraftLogitsCache | None = None
++    # For speculators that draft trees: `[max_num_reqs, num_speculative_tokens
++    # + 1]` int32, the parent of each verify row of the request in that
++    # request-state slot (-1 at the root), written by `propose` with its draft
++    # tokens. The runner verifies every step along it (`SpecTreeInputs`,
++    # `TreeRejectionSampler`), requires every target attention backend to
++    # support that, and calls `commit_spec_tree`. None: chains.
++    spec_tree_parents: torch.Tensor | None = None
+ 
+     @abstractmethod
+     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+@@ -135,6 +142,17 @@ class BaseSpeculator(ABC):
+         """Prepare draft-side watermarking before `propose`. No-op by default."""
+         return
+ 
++    def commit_spec_tree(
++        self, input_batch: InputBatch, num_sampled: torch.Tensor
++    ) -> None:
++        """For speculators that set `spec_tree_parents`, called every step
++        after verification and before the target's state is post-processed
++        (e.g. saved for prefix caching): move the accepted path's KV and
++        recurrent state into chain order. The path is
++        `input_batch.spec_tree_path` (None when nothing was verified),
++        `num_sampled` rows per request."""
++        raise NotImplementedError
++
+     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
+         """A new or resumed request was assigned request-state slot
+         `req_index`, e.g. to reset per-slot state. No-op by default."""
+diff --git a/vllm/v1/worker/gpu/spec_decode/speculator_config.py b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
+index aa43148..73b8b77 100644
+--- a/vllm/v1/worker/gpu/spec_decode/speculator_config.py
++++ b/vllm/v1/worker/gpu/spec_decode/speculator_config.py
+@@ -66,6 +66,9 @@ class SpeculatorConfig:
+     one_token_draft_decodes: ClassVar[bool] = False
+ 
+     supports_watermarking: ClassVar[bool] = False
++    # Its speculator drafts trees (`BaseSpeculator.spec_tree_parents`). The
++    # input processor rejects requests that tree verification can't serve.
++    drafts_trees: ClassVar[bool] = False
+     # Prefill context parallelism.
+     supports_pcp: ClassVar[bool] = False
+     # Its context KV is projected from the target's hidden states, so it supports
+@@ -514,7 +517,7 @@ def get_speculator_config_class(
+         return config_cls
+     declared_cls = _get_draft_declared_config_class(spec_config)
+     if declared_cls is not None and issubclass(declared_cls, config_cls):
+-        return declared_cls
++        return declared_cls.specialize(spec_config)
+     return config_cls.specialize(spec_config)
+ 
+ 
+diff --git a/vllm/v1/worker/gpu/spec_decode/tree_rejection_sampler.py b/vllm/v1/worker/gpu/spec_decode/tree_rejection_sampler.py
+new file mode 100644
+index 0000000..b4a700d
+--- /dev/null
++++ b/vllm/v1/worker/gpu/spec_decode/tree_rejection_sampler.py
+@@ -0,0 +1,237 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from __future__ import annotations
++
++import torch
++
++from vllm.config.model import PROCESSED_LOGPROBS_MODES
++from vllm.triton_utils import tl, triton
++from vllm.v1.outputs import LogprobsTensors
++from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
++from vllm.v1.worker.gpu.metrics.logits import get_num_nans
++from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
++from vllm.v1.worker.gpu.sample.output import SamplerOutput
++from vllm.v1.worker.gpu.sample.sampler import Sampler
++from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
++    _iter_request_chunks,
++    get_max_chunk_logits,
++)
++
++
++@triton.jit
++def _tree_accept_kernel(
++    # [max_num_reqs, TREE_SIZE]
++    path_ptr,
++    path_stride,
++    # [num_reqs]
++    num_sampled_ptr,
++    # [num_reqs, TREE_SIZE]
++    sampled_ptr,
++    sampled_stride,
++    # [num_logits]
++    target_ptr,
++    # [num_tokens]
++    input_ids_ptr,
++    # [num_tokens]
++    positions_ptr,
++    # [num_logits]
++    logits_indices_ptr,
++    # [num_reqs + 1]
++    cu_num_logits_ptr,
++    # [num_reqs, TREE_SIZE]
++    parents_ptr,
++    parents_stride,
++    # [num_reqs]
++    idx_mapping_ptr,
++    # [max_num_reqs]
++    prefill_len_ptr,
++    TREE_SIZE: tl.constexpr,
++    PADDED_TREE_SIZE: tl.constexpr,
++    logprob_rows_ptr=None,
++):
++    batch_idx = tl.program_id(0)
++    start = tl.load(cu_num_logits_ptr + batch_idx)
++    num_rows = tl.load(cu_num_logits_ptr + batch_idx + 1) - start
++    row_block = tl.arange(0, PADDED_TREE_SIZE)
++    valid = row_block < num_rows
++    parents = tl.load(
++        parents_ptr + batch_idx * parents_stride + row_block, mask=valid, other=-1
++    )
++    token_idx = tl.load(logits_indices_ptr + start + row_block, mask=valid, other=0)
++    drafts = tl.load(input_ids_ptr + token_idx, mask=valid, other=-1).to(tl.int64)
++    targets = tl.load(target_ptr + start + row_block, mask=valid, other=-1).to(tl.int64)
++    target = tl.sum(tl.where(row_block == 0, targets, 0))
++    sampled = tl.where(row_block == 0, target, 0)
++    path = row_block
++    cur = 0
++    depth = 0
++    # Draft rows of a step that starts within the prefill are placeholders.
++    req_state_idx = tl.load(idx_mapping_ptr + batch_idx)
++    root_pos = tl.load(positions_ptr + tl.load(logits_indices_ptr + start))
++    found = root_pos >= tl.load(prefill_len_ptr + req_state_idx)
++    while found:
++        # The first child of the accepted row that drafted the target's sample.
++        match = (row_block > 0) & (parents == cur) & (drafts == target)
++        child = tl.min(tl.where(match, row_block, PADDED_TREE_SIZE))
++        found = child < PADDED_TREE_SIZE
++        if found:
++            cur = child
++            depth += 1
++            target = tl.sum(tl.where(row_block == child, targets, 0))
++            sampled = tl.where(row_block == depth, target, sampled)
++            path = tl.where(row_block == depth, child, path)
++    tl.store(num_sampled_ptr + batch_idx, depth + 1)
++    if logprob_rows_ptr is not None:
++        # Keep the original request spans. The output processor uses only the
++        # first num_sampled rows of each span.
++        tl.store(logprob_rows_ptr + start + row_block, start + path, mask=valid)
++    tl.store(
++        path_ptr + batch_idx * path_stride + row_block, path, mask=row_block < TREE_SIZE
++    )
++    tl.store(
++        sampled_ptr + batch_idx * sampled_stride + row_block,
++        sampled,
++        mask=row_block < TREE_SIZE,
++    )
++
++
++class TreeRejectionSampler:
++    """Verifies tree drafts (`InputBatch.spec_tree_parents`) by sample and
++    match. The target samples every verify row as the sampler would, seeded by
++    the row's (depth) position. From the root, the child whose draft is its
++    parent's sample is accepted, down to a row with no such child. Every output
++    token is then the target's own sample, so this is lossless for any drafts,
++    and seeded requests reproduce non-speculative output.
++
++    Outputs the accepted path as a chain, and leaves its rows in
++    `InputBatch.spec_tree_path` for the speculator. Returned logprobs follow
++    the accepted path through the target's evaluated rows."""
++
++    enable_adaptive_verification = False
++
++    def __init__(
++        self,
++        sampler: Sampler,
++        max_num_reqs: int,
++        tree_size: int,
++        device: torch.device,
++    ):
++        self.sampler = sampler
++        self.path = torch.zeros(
++            max_num_reqs, tree_size, dtype=torch.int32, device=device
++        )
++
++    def _sample_target(
++        self, logits: torch.Tensor, input_batch: InputBatch
++    ) -> tuple[torch.Tensor, LogprobsTensors | None]:
++        pos = input_batch.positions[input_batch.logits_indices]
++        input_ids = input_batch.input_ids[input_batch.logits_indices]
++        cu_num_logits_np = input_batch.cu_num_logits_np
++        seq_lens_np = input_batch.seq_lens_cpu_upper_bound.numpy()
++        logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
++        use_processed = self.sampler.logprobs_mode in PROCESSED_LOGPROBS_MODES
++        chunks = []
++        logprobs_chunks = []
++        for start, end in _iter_request_chunks(
++            cu_num_logits_np, get_max_chunk_logits(logits.shape[-1])
++        ):
++            lo = int(cu_num_logits_np[start])
++            hi = int(cu_num_logits_np[end])
++            # With one row for a constrained request, this is the same target
++            # sampling path as a non-speculative step (including processors).
++            sampled, processed_logits = self.sampler.sample(
++                logits[lo:hi],
++                input_batch.expanded_idx_mapping[lo:hi],
++                input_batch.idx_mapping[start:end],
++                input_batch.idx_mapping_np[start:end],
++                pos[lo:hi],
++                input_ids[lo:hi],
++                input_batch.expanded_local_pos[lo:hi],
++                seq_lens_np[start:end],
++                return_logprobs=logprobs_dims is not None,
++            )
++            chunks.append(sampled)
++            if logprobs_dims is not None:
++                num_logprobs, max_token_ids = logprobs_dims
++                logprobs_chunks.append(
++                    compute_topk_scores(
++                        processed_logits if use_processed else logits[lo:hi],
++                        num_logprobs,
++                        sampled,
++                        logprob_token_ids_state=self.sampler.logprob_token_ids_state,
++                        expanded_idx_mapping=input_batch.expanded_idx_mapping[lo:hi],
++                        max_per_req_token_ids=max_token_ids,
++                        logits_mode=self.sampler.logprobs_mode
++                        in ("raw_logits", "processed_logits"),
++                    )
++                )
++            del processed_logits
++        target_logprobs = (
++            LogprobsTensors.cat(logprobs_chunks, cu_num_logits_np.tolist())
++            if logprobs_chunks
++            else None
++        )
++        target = chunks[0] if len(chunks) == 1 else torch.cat(chunks)
++        return target, target_logprobs
++
++    def __call__(
++        self,
++        logits: torch.Tensor,
++        input_batch: InputBatch,
++        draft_logits: object = None,
++        num_drafts: torch.Tensor | None = None,
++    ) -> SamplerOutput:
++        # Draft early exit needs adaptive verification, which trees refuse.
++        assert num_drafts is None
++        parents = input_batch.spec_tree_parents
++        assert parents is not None
++        num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
++        target, logprobs = self._sample_target(logits, input_batch)
++        logprob_rows = torch.empty_like(target) if logprobs is not None else None
++
++        num_reqs = input_batch.num_reqs
++        tree_size = self.path.shape[1]
++        sampled = target.new_empty(num_reqs, tree_size)
++        num_sampled = torch.empty(num_reqs, dtype=torch.int32, device=target.device)
++        _tree_accept_kernel[(num_reqs,)](
++            self.path,
++            self.path.stride(0),
++            num_sampled,
++            sampled,
++            sampled.stride(0),
++            target,
++            input_batch.input_ids,
++            input_batch.positions,
++            input_batch.logits_indices,
++            input_batch.cu_num_logits,
++            parents,
++            parents.stride(0),
++            input_batch.idx_mapping,
++            self.sampler.req_states.prefill_len.gpu,
++            TREE_SIZE=tree_size,
++            PADDED_TREE_SIZE=triton.next_power_of_2(tree_size),
++            logprob_rows_ptr=logprob_rows,
++            num_warps=1,
++        )
++        input_batch.spec_tree_path = self.path[:num_reqs]
++        num_sampled, num_rejected = get_num_sampled_and_rejected(
++            num_sampled,
++            input_batch.seq_lens,
++            input_batch.cu_num_logits,
++            input_batch.idx_mapping,
++            self.sampler.req_states.prefill_len.gpu,
++        )
++        if logprobs is not None:
++            assert logprob_rows is not None
++            logprobs = logprobs._replace(
++                logprob_token_ids=logprobs.logprob_token_ids[logprob_rows],
++                logprobs=logprobs.logprobs[logprob_rows],
++                selected_token_ranks=logprobs.selected_token_ranks[logprob_rows],
++            )
++        return SamplerOutput(
++            sampled_token_ids=sampled,
++            logprobs_tensors=logprobs,
++            num_nans=num_nans,
++            num_sampled=num_sampled,
++            num_rejected=num_rejected,
++        )

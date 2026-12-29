@@ -18,6 +18,7 @@ NVFP4_SPLIT_KV_MIN_TOKENS="${NVFP4_SPLIT_KV_MIN_TOKENS:-0}"
 NVFP4_NATIVE_PREFILL="${NVFP4_NATIVE_PREFILL:-2}"
 SPLIT_SWA="${SPLIT_SWA:-0}"
 SM120_FUSIONS="${SM120_FUSIONS:-1}"
+DFLASH_TREE="${DFLASH_TREE:-0}"
 DFLASH_TWO_STAGE_HEAD="${DFLASH_TWO_STAGE_HEAD:-1}"
 NVFP4_MLP_BACKEND="${NVFP4_MLP_BACKEND:-auto}"
 NVFP4_W4A16_BACKEND="${NVFP4_W4A16_BACKEND:-auto}"
@@ -43,6 +44,7 @@ fi
 [[ "$NVFP4_NATIVE_PREFILL" =~ ^[012]$ ]] || die "NVFP4_NATIVE_PREFILL must be 0, 1, or 2"
 [[ "$SPLIT_SWA" =~ ^[01]$ ]] || die "SPLIT_SWA must be 0 or 1"
 [[ "$SM120_FUSIONS" =~ ^[01]$ ]] || die "SM120_FUSIONS must be 0 or 1"
+[[ "$DFLASH_TREE" =~ ^[01]$ ]] || die "DFLASH_TREE must be 0 or 1"
 [[ "$DFLASH_TWO_STAGE_HEAD" =~ ^[01]$ ]] || die "DFLASH_TWO_STAGE_HEAD must be 0 or 1"
 [[ "$NVFP4_MLP_BACKEND" =~ ^(auto|flashinfer_cutlass|flashinfer_b12x)$ ]] || die "NVFP4_MLP_BACKEND must be auto, flashinfer_cutlass or flashinfer_b12x"
 [[ "$NVFP4_W4A16_BACKEND" =~ ^(auto|marlin|humming)$ ]] || die "NVFP4_W4A16_BACKEND must be auto, marlin or humming"
@@ -201,14 +203,22 @@ fi
 DFLASH_TOKENS="${DFLASH_TOKENS:-15}"
 DFLASH_SAMPLE_METHOD="${DFLASH_SAMPLE_METHOD:-probabilistic}"
 DFLASH_TEMP_SCALE="${DFLASH_TEMP_SCALE:-1.0}"
-DFLASH_REJECTION_METHOD="${DFLASH_REJECTION_METHOD:-block}"
 [[ "$DFLASH_TOKENS" =~ ^(0|[1-9][0-9]*)$ ]] || die "DFLASH_TOKENS must be a non-negative decimal integer without leading zeros"
 if [[ "$DFLASH_TOKENS" != 0 ]]; then
+  DFLASH_TREE_CONFIG=""
+  if [[ "$DFLASH_TREE" == 1 ]]; then
+    [[ "$DFLASH_TOKENS" =~ ^([1-9]|1[0-5])$ ]] || die "DFLASH_TREE requires 1 to 15 draft tokens"
+    DFLASH_REJECTION_METHOD="${DFLASH_REJECTION_METHOD:-standard}"
+    [[ "$DFLASH_REJECTION_METHOD" == standard ]] || die "DFLASH_TREE requires DFLASH_REJECTION_METHOD=standard"
+    DFLASH_TREE_CONFIG=',"dflash2_selector":"tree"'
+  else
+    DFLASH_REJECTION_METHOD="${DFLASH_REJECTION_METHOD:-block}"
+  fi
   [[ -f "$DRAFT_DIR/.installed-revision" && "$(cat "$DRAFT_DIR/.installed-revision")" == "$DRAFT_REVISION" ]] \
     || die "Run $SCRIPT_DIR/install.sh first (missing drafter $DRAFT_REPO@$DRAFT_REVISION)"
   DOCKER_VOLUMES+=(-v "$DRAFT_DIR:/models/Muse-Glimmer-1.5-30B-NVFP4-assistant:ro")
   ARGS+=(
-    --speculative-config "{\"method\":\"dflash\",\"model\":\"/models/Muse-Glimmer-1.5-30B-NVFP4-assistant\",\"num_speculative_tokens\":$DFLASH_TOKENS,\"draft_sample_method\":\"$DFLASH_SAMPLE_METHOD\",\"draft_temperature_scale\":$DFLASH_TEMP_SCALE,\"rejection_sample_method\":\"$DFLASH_REJECTION_METHOD\"}"
+    --speculative-config "{\"method\":\"dflash\",\"model\":\"/models/Muse-Glimmer-1.5-30B-NVFP4-assistant\",\"num_speculative_tokens\":$DFLASH_TOKENS,\"draft_sample_method\":\"$DFLASH_SAMPLE_METHOD\",\"draft_temperature_scale\":$DFLASH_TEMP_SCALE,\"rejection_sample_method\":\"$DFLASH_REJECTION_METHOD\"$DFLASH_TREE_CONFIG}"
     --per-request-spec-decode-metrics summary
   )
 fi

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Tree verification follows vLLM PRs #78331 and #71940.
 """SM120 GQA-Packed Deterministic Split-KV Sliding-Window & Verify Attention.
 
 In FlashAttention-2 (`flash::mha_varlen_fwd`), both GQA query-head packing and
@@ -122,6 +123,8 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
     block_table_ptr,
     cu_seqlens_q_ptr,
     seqused_k_ptr,
+    TreeAnc_ptr,
+    TreeDepth_ptr,
     Out_ptr,
     OutPart_ptr,
     LsePart_ptr,
@@ -149,6 +152,9 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     SINGLE_SPLIT: tl.constexpr,
+    TREE_SIZE: tl.constexpr,
+    ANC_REQ_STRIDE: tl.constexpr,
+    DEPTH_REQ_STRIDE: tl.constexpr,
 ):
     TOKENS_PER_TILE: tl.constexpr = BLOCK_M // G
 
@@ -190,23 +196,32 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
     q_head = kv_head * G + gqa_idx
 
     seqlen_k = tl.load(seqused_k_ptr + req_id)
-    pos_q = (seqlen_k - q_len) + local_t
-
-    t_hi = tl.minimum(q_len, t0 + TOKENS_PER_TILE) - 1
-    pos_lo = (seqlen_k - q_len) + t0
-    pos_hi = (seqlen_k - q_len) + t_hi
-
-    if WINDOW > 0:
-        k_min = tl.maximum(0, pos_lo - (WINDOW - 1))
-    else:
-        k_min = 0
-
-    if CAUSAL:
-        k_end = tl.minimum(seqlen_k, tl.maximum(0, pos_hi + 1))
-    elif WINDOW > 0:
-        k_end = tl.minimum(seqlen_k, tl.maximum(0, pos_hi + WINDOW))
-    else:
+    ctx_len = seqlen_k - q_len
+    if TREE_SIZE > 0:
+        is_tree = q_len <= TREE_SIZE
+        q_depth = tl.load(
+            TreeDepth_ptr + req_id * DEPTH_REQ_STRIDE + local_t,
+            mask=row_valid & is_tree, other=0,
+        )
+        anc = tl.load(
+            TreeAnc_ptr + req_id * ANC_REQ_STRIDE + local_t,
+            mask=row_valid & is_tree, other=0,
+        ).to(tl.uint32)
+        pos_q = ctx_len + tl.where(is_tree, q_depth, local_t)
+        k_min = tl.maximum(0, ctx_len - (WINDOW - 1)) if WINDOW > 0 else 0
         k_end = seqlen_k
+    else:
+        pos_q = ctx_len + local_t
+        t_hi = tl.minimum(q_len, t0 + TOKENS_PER_TILE) - 1
+        pos_lo = ctx_len + t0
+        pos_hi = ctx_len + t_hi
+        k_min = tl.maximum(0, pos_lo - (WINDOW - 1)) if WINDOW > 0 else 0
+        if CAUSAL:
+            k_end = tl.minimum(seqlen_k, tl.maximum(0, pos_hi + 1))
+        elif WINDOW > 0:
+            k_end = tl.minimum(seqlen_k, tl.maximum(0, pos_hi + WINDOW))
+        else:
+            k_end = seqlen_k
 
     n_lo = k_min // BLOCK_N
     n_hi = tl.where(k_end > k_min, (k_end + BLOCK_N - 1) // BLOCK_N, n_lo)
@@ -285,8 +300,24 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
         )
 
         qk = tl.dot(q, tl.trans(k)) * sm_scale_log2
-        dist = pos_q[:, None] - keys[None, :]
-        if CAUSAL:
+        if TREE_SIZE > 0:
+            tree_key = is_tree & key_valid & (keys >= ctx_len)
+            tree_col = tl.where(tree_key, keys - ctx_len, 0)
+            k_depth = tl.load(
+                TreeDepth_ptr + req_id * DEPTH_REQ_STRIDE + tree_col,
+                mask=tree_key, other=0,
+            )
+            pos_k = tl.where(tree_key, ctx_len + k_depth, keys)
+            is_ancestor = ((anc[:, None] >> tree_col[None, :]) & 1) != 0
+            dist = pos_q[:, None] - pos_k[None, :]
+            allowed = (keys[None, :] < ctx_len) | is_ancestor
+            vis = row_valid[:, None] & key_valid[None, :] & tl.where(
+                is_tree, allowed, dist >= 0
+            )
+            if WINDOW > 0:
+                vis &= dist < WINDOW
+        elif CAUSAL:
+            dist = pos_q[:, None] - keys[None, :]
             if WINDOW > 0:
                 vis = (
                     row_valid[:, None]
@@ -298,6 +329,7 @@ def _sm120_swa_gqa_splitkv_partial_kernel(
                 vis = row_valid[:, None] & key_valid[None, :] & (dist >= 0)
         else:
             if WINDOW > 0:
+                dist = pos_q[:, None] - keys[None, :]
                 vis = (
                     row_valid[:, None]
                     & key_valid[None, :]
@@ -480,6 +512,8 @@ def sm120_swa_gqa_splitkv_attention(
     window_left: int,
     causal: bool = True,
     batch_invariant: bool = False,
+    spec_tree_anc_masks: torch.Tensor | None = None,
+    spec_tree_depths: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Execute SM120 GQA-packed deterministic Split-KV paged attention into `out`."""
     num_actual_tokens, num_heads, head_dim = q.shape
@@ -491,6 +525,15 @@ def sm120_swa_gqa_splitkv_attention(
     g = num_heads // num_kv_heads
     num_reqs = cu_seqlens_q.shape[0] - 1
     window = (window_left + 1) if window_left >= 0 else 0
+    use_spec_tree = spec_tree_anc_masks is not None
+    if use_spec_tree and (
+        not causal
+        or spec_tree_depths is None
+        or spec_tree_depths.shape != spec_tree_anc_masks.shape
+        or not 1 <= spec_tree_anc_masks.shape[1] <= 16
+        or not 1 <= max_seqlen_q <= 16
+    ):
+        raise ValueError("Split-KV tree verification requires causal depth and mask rows.")
 
     block_m, block_n, num_splits = plan_sm120_swa_splitkv(
         num_reqs=num_reqs,
@@ -531,6 +574,8 @@ def sm120_swa_gqa_splitkv_attention(
         block_table,
         cu_seqlens_q,
         seqused_k,
+        spec_tree_anc_masks,
+        spec_tree_depths,
         out,
         out_part,
         lse_part,
@@ -558,6 +603,9 @@ def sm120_swa_gqa_splitkv_attention(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         SINGLE_SPLIT=single_split,
+        TREE_SIZE=spec_tree_anc_masks.shape[1] if use_spec_tree else 0,
+        ANC_REQ_STRIDE=spec_tree_anc_masks.stride(0) if use_spec_tree else 0,
+        DEPTH_REQ_STRIDE=spec_tree_depths.stride(0) if spec_tree_depths is not None else 0,
         num_warps=8 if (block_m >= 64 or block_n >= 64) else 4,
         num_stages=2,
     )
