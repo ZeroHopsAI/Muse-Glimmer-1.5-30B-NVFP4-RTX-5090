@@ -3,6 +3,7 @@ FROM ${BASE_IMAGE}
 COPY patch_vllm_startup.patch patch_muse_decode_kernels.patch patch_dflash_prefix_reuse.patch patch_dflash_prefill_skip.patch /tmp/
 COPY patch_nvfp4_kv_page.py /tmp/patch_nvfp4_kv_page.py
 COPY patch_muse_api.py /tmp/patch_muse_api.py
+COPY patch_muse_tool_parser.patch /tmp/patch_muse_tool_parser.patch
 COPY patch_xqa_splits.py /tmp/patch_xqa_splits.py
 COPY patch_muse_fusions.py /tmp/patch_muse_fusions.py
 COPY muse_scheduler.py /tmp/muse_scheduler.py
@@ -27,6 +28,7 @@ RUN set -eux; \
     patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_dflash_prefill_skip.patch; \
     python3 -I /tmp/patch_nvfp4_kv_page.py; \
     python3 -I /tmp/patch_muse_api.py; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_muse_tool_parser.patch; \
     python3 -I /tmp/patch_xqa_splits.py; \
     python3 -I /tmp/patch_muse_fusions.py; \
     mv /tmp/muse_glp.py "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/"; \
@@ -71,11 +73,14 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/reasoning/muse_reasoning_parser.py" \
       "${SITE_PACKAGES}/vllm/tool_parsers/muse_glimmer_tool_parser.py" \
       "${SITE_PACKAGES}/vllm/tool_parsers/muse_tool_parser.py" \
+      "${SITE_PACKAGES}/vllm/parser/engine/parser_engine.py" \
+      "${SITE_PACKAGES}/vllm/parser/engine/streaming_parser_engine.py" \
       "${SITE_PACKAGES}/vllm/parser/abstract_parser.py" \
       "${SITE_PACKAGES}/vllm/v1/structured_output/__init__.py" \
       "${SITE_PACKAGES}/vllm/entrypoints/anthropic/serving.py" \
       "${SITE_PACKAGES}/vllm/entrypoints/anthropic/api_router.py" \
       "${SITE_PACKAGES}/vllm/entrypoints/openai/chat_completion/serving.py" \
+      "${SITE_PACKAGES}/vllm/entrypoints/openai/responses/streaming_events.py" \
       "${SITE_PACKAGES}/vllm/v1/attention/backends/flashinfer.py" \
       "${SITE_PACKAGES}/vllm/v1/attention/backends/flash_attn.py" \
       "${SITE_PACKAGES}/vllm/v1/attention/ops/sm120_swa_splitkv.py" \

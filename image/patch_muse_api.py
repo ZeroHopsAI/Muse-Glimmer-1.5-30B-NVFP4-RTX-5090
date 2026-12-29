@@ -4,6 +4,8 @@ Keep tool handoff separate from structured answer grammar, restrict prompt
 decoding to the current turn, and preserve streamed content and tool types.
 Also support Anthropic thinking budgets, prefix reuse and SSE heartbeats,
 and report continuous usage on OpenAI echo chunks.
+
+The Dockerfile applies patch_muse_tool_parser.patch after these API changes.
 """
 from pathlib import Path
 

@@ -1,0 +1,982 @@
+--- a/vllm/entrypoints/anthropic/serving.py
++++ b/vllm/entrypoints/anthropic/serving.py
+@@ -38,6 +38,7 @@
+     translate_error_type,
+ )
+ from vllm.entrypoints.generate.base.protocol import (
++    DeltaToolCall,
+     JsonSchemaResponseFormat,
+     ResponseFormat,
+     StreamOptions,
+@@ -1124,6 +1125,25 @@
+                 events.extend(stop_active_block())
+                 return events
+
++            def tool_args_delta(tool_call: DeltaToolCall) -> str | None:
++                if (
++                    state.tool_use_id is None
++                    or tool_index_to_id.get(tool_call.index) != state.tool_use_id
++                    or not tool_call.function
++                    or not tool_call.function.arguments
++                ):
++                    return None
++                args = tool_call.function.arguments
++                last_tool_args.append(args)
++                chunk = AnthropicStreamEvent(
++                    index=state.block_index,
++                    type="content_block_delta",
++                    delta=AnthropicDelta(type="input_json_delta", partial_json=args),
++                )
++                return wrap_data_with_event(
++                    chunk.model_dump_json(exclude_unset=True), "content_block_delta"
++                )
++
+             async for origin_chunk in generator:
+                 if isinstance(origin_chunk, ErrorResponse):
+                     raise _StreamError(origin_chunk.error)
+@@ -1184,8 +1204,22 @@
+                     stop_sequence = origin_chunk.choices[0].stop_reason
+                     # continue
+
++                delta = origin_chunk.choices[0].delta
++                tool_calls = delta.tool_calls
++                reasoning_delta = delta.reasoning
++                if reasoning_delta and state.tool_use_id is not None:
++                    # A continuation can finish the active tool in the same
++                    # chunk that starts a thinking block.
++                    prefix = 0
++                    for tool_call in tool_calls:
++                        if tool_call.id is not None:
++                            break
++                        if event := tool_args_delta(tool_call):
++                            yield event
++                        prefix += 1
++                    tool_calls = tool_calls[prefix:]
++
+                 # thinking / text content
+-                reasoning_delta = origin_chunk.choices[0].delta.reasoning
+                 if reasoning_delta is not None:
+                     if reasoning_delta == "":
+                         pass
+@@ -1242,80 +1276,25 @@
+                         data = chunk.model_dump_json(exclude_unset=True)
+                         yield wrap_data_with_event(data, "content_block_delta")
+
+-                # tool calls - process all tool calls in the delta
+-                if len(origin_chunk.choices[0].delta.tool_calls) > 0:
+-                    for tool_call in origin_chunk.choices[0].delta.tool_calls:
+-                        if tool_call.id is not None:
+-                            # Update mapping for incremental updates
+-                            tool_index_to_id[tool_call.index] = tool_call.id
+-                            # Only create new block if different tool call
+-                            # AND has a name
+-                            tool_name = (
+-                                tool_call.function.name if tool_call.function else None
++                for tool_call in tool_calls:
++                    if tool_call.id is not None:
++                        tool_index_to_id[tool_call.index] = tool_call.id
++                        tool_name = tool_call.function.name if tool_call.function else None
++                        if state.tool_use_id != tool_call.id and tool_name is not None:
++                            for event in stop_and_flush():
++                                yield event
++                            tool_used = True
++                            last_tool_args = []
++                            yield start_block(
++                                AnthropicContentBlock(
++                                    type="tool_use",
++                                    id=tool_call.id,
++                                    name=tool_name,
++                                    input={},
++                                )
+                             )
+-                            if (
+-                                state.tool_use_id != tool_call.id
+-                                and tool_name is not None
+-                            ):
+-                                for event in stop_and_flush():
+-                                    yield event
+-                                tool_used = True
+-                                last_tool_args = []
+-                                start_event = start_block(
+-                                    AnthropicContentBlock(
+-                                        type="tool_use",
+-                                        id=tool_call.id,
+-                                        name=tool_name,
+-                                        input={},
+-                                    )
+-                                )
+-                                yield start_event
+-                            # Handle initial arguments if present
+-                            if (
+-                                tool_call.function
+-                                and tool_call.function.arguments
+-                                and state.tool_use_id == tool_call.id
+-                            ):
+-                                last_tool_args.append(tool_call.function.arguments)
+-                                chunk = AnthropicStreamEvent(
+-                                    index=(
+-                                        state.block_index
+-                                        if state.block_index is not None
+-                                        else state.content_block_index
+-                                    ),
+-                                    type="content_block_delta",
+-                                    delta=AnthropicDelta(
+-                                        type="input_json_delta",
+-                                        partial_json=tool_call.function.arguments,
+-                                    ),
+-                                )
+-                                data = chunk.model_dump_json(exclude_unset=True)
+-                                yield wrap_data_with_event(data, "content_block_delta")
+-                        else:
+-                            # Incremental update - use index to find tool_use_id
+-                            tool_use_id = tool_index_to_id.get(tool_call.index)
+-                            if (
+-                                tool_use_id is not None
+-                                and tool_call.function
+-                                and tool_call.function.arguments
+-                                and state.tool_use_id == tool_use_id
+-                            ):
+-                                last_tool_args.append(tool_call.function.arguments)
+-                                chunk = AnthropicStreamEvent(
+-                                    index=(
+-                                        state.block_index
+-                                        if state.block_index is not None
+-                                        else state.content_block_index
+-                                    ),
+-                                    type="content_block_delta",
+-                                    delta=AnthropicDelta(
+-                                        type="input_json_delta",
+-                                        partial_json=tool_call.function.arguments,
+-                                    ),
+-                                )
+-                                data = chunk.model_dump_json(exclude_unset=True)
+-                                yield wrap_data_with_event(data, "content_block_delta")
+-                    continue
++                    if event := tool_args_delta(tool_call):
++                        yield event
+             for event in stop_and_flush():
+                 yield event
+             stop_message = AnthropicStreamEvent(type="message_stop")
+--- a/vllm/entrypoints/openai/responses/streaming_events.py
++++ b/vllm/entrypoints/openai/responses/streaming_events.py
+@@ -1262,7 +1262,9 @@
+
+     The Responses API emits typed SSE events (one type per event), so a
+     compound DeltaMessage must be split before entering the state machine.
+-    Order: reasoning -> content -> tool_calls (grouped by index).
++    Complete continuations of open calls before emitting new reasoning,
++    content, or calls. Otherwise the state machine can close a call
++    before its final JSON fragment. Group tool deltas by call index.
+     """
+     has_reasoning = delta.reasoning is not None
+     has_content = delta.content is not None
+@@ -1275,17 +1277,26 @@
+     ):
+         return [delta]
+
+-    deltas: list[DeltaMessage] = []
++    def _is_continuation(tc: DeltaToolCall) -> bool:
++        # A nameless fragment with no id: an argument tail for a call
++        # already opened by an earlier delta, not a new call.
++        return tc.id is None and tc.function is not None and tc.function.name is None
++
++    groups: dict[int | None, list[DeltaToolCall]] = {}
++    for tc in delta.tool_calls:
++        groups.setdefault(tc.index, []).append(tc)
++    continuations = []
++    calls = []
++    for group in groups.values():
++        target = continuations if all(_is_continuation(tc) for tc in group) else calls
++        target.append(DeltaMessage(tool_calls=group))
++
++    deltas = continuations
+     if has_reasoning:
+         deltas.append(DeltaMessage(reasoning=delta.reasoning))
+     if has_content:
+         deltas.append(DeltaMessage(content=delta.content))
+-    if has_tools:
+-        groups: dict[int | None, list[DeltaToolCall]] = {}
+-        for tc in delta.tool_calls:
+-            groups.setdefault(tc.index, []).append(tc)
+-        for tcs in groups.values():
+-            deltas.append(DeltaMessage(tool_calls=tcs))
++    deltas.extend(calls)
+     return deltas or [delta]
+
+
+--- a/vllm/parser/engine/parser_engine.py
++++ b/vllm/parser/engine/parser_engine.py
+@@ -29,7 +29,10 @@
+     ParserEngineConfig,
+     ParserState,
+ )
+-from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
++from vllm.parser.engine.streaming_parser_engine import (
++    StreamingParserEngine,
++    get_parser_vocab,
++)
+ from vllm.parser.utils import JsonMemberScan
+ from vllm.renderers.chat_utils import get_tool_call_id_type, make_tool_call_id
+ from vllm.tool_parsers.utils import (
+@@ -256,7 +259,7 @@
+
+     @cached_property
+     def vocab(self) -> dict[str, int]:
+-        return self.model_tokenizer.get_vocab()
++        return get_parser_vocab(self.model_tokenizer)
+
+     # ── Engine lifecycle ──────────────────────────────────────────────
+
+--- a/vllm/parser/engine/streaming_parser_engine.py
++++ b/vllm/parser/engine/streaming_parser_engine.py
+@@ -8,6 +8,7 @@
+ import functools
+ from collections.abc import Sequence
+ from dataclasses import dataclass
++from threading import RLock
+
+ from vllm.parser.engine.events import EventType, SemanticEvent
+ from vllm.parser.engine.incremental_lexer import (
+@@ -39,6 +40,105 @@
+     extra_token_ids: dict[int, str]
+
+
++@dataclass(slots=True)
++class _CompiledParserInit:
++    config: ParserEngineConfig
++    tokenizer: object
++    token_ids: dict[int, str]
++    lexer_shape: LexerShape
++    has_drops: bool
++
++
++# Retain the objects in each bounded cache entry so identity keys cannot be
++# reused after a config or tokenizer is collected. Live parsers own their
++# scanner and lexer buffers independently of the cached shapes.
++_CACHE_LOCK = RLock()
++_VOCAB_CACHE: dict[int, tuple[object, dict[str, int]]] = {}
++_COMPILED_INIT_CACHE: dict[tuple[int, int], _CompiledParserInit] = {}
++_CONFIG_TERMINALS_CACHE: dict[
++    tuple[int, frozenset[ParserState]],
++    tuple[ParserEngineConfig, frozenset[str], frozenset[str]],
++] = {}
++
++
++def _remember(cache, key, value, limit: int = 32) -> None:
++    if len(cache) >= limit:
++        del cache[next(iter(cache))]
++    cache[key] = value
++
++
++def get_parser_vocab(tokenizer) -> dict[str, int]:
++    with _CACHE_LOCK:
++        key = id(tokenizer)
++        entry = _VOCAB_CACHE.get(key)
++        if entry is None:
++            entry = (tokenizer, tokenizer.get_vocab())
++            _remember(_VOCAB_CACHE, key, entry, limit=4)
++        return entry[1]
++
++
++def _compile_parser_init(
++    config: ParserEngineConfig, tokenizer, vocab: dict[str, int] | None
++) -> _CompiledParserInit:
++    resolved: dict[int, str] = {}
++    drop_info = None
++    if tokenizer is not None:
++        if vocab is None and config.token_id_terminals:
++            vocab = get_parser_vocab(tokenizer)
++        resolved = {
++            vocab[text]: name
++            for name, text in config.token_id_terminals.items()
++            if vocab is not None and text in vocab
++        }
++        drop_info = _build_drop_info(config, tokenizer)
++
++    lexer_shape = config.lexer_shape
++    if drop_info is not None:
++        resolved.update(drop_info.extra_token_ids)
++        lexer_shape = drop_info.lexer_shape
++    return _CompiledParserInit(
++        config, tokenizer, resolved, lexer_shape, drop_info is not None
++    )
++
++
++def _parser_init(
++    config: ParserEngineConfig, tokenizer, vocab: dict[str, int] | None
++) -> _CompiledParserInit:
++    with _CACHE_LOCK:
++        # Only the tokenizer's cached vocabulary shares compiled terminals.
++        # An explicit mapping can vary independently of the tokenizer.
++        entry = _VOCAB_CACHE.get(id(tokenizer))
++        if vocab is not None and (entry is None or vocab is not entry[1]):
++            return _compile_parser_init(config, tokenizer, vocab)
++        key = (id(config), id(tokenizer))
++        cached = _COMPILED_INIT_CACHE.get(key)
++        if cached is None:
++            cached = _compile_parser_init(config, tokenizer, vocab)
++            _remember(_COMPILED_INIT_CACHE, key, cached)
++        return cached
++
++
++def _config_tool_terminals(
++    config: ParserEngineConfig, tool_states: frozenset[ParserState]
++) -> tuple[frozenset[str], frozenset[str]]:
++    with _CACHE_LOCK:
++        key = (id(config), tool_states)
++        entry = _CONFIG_TERMINALS_CACHE.get(key)
++        if entry is None:
++            terminals = set()
++            exits = set()
++            for (state, terminal), transition in config.transitions.items():
++                if state in tool_states or transition.next_state in tool_states:
++                    terminals.add(terminal)
++                # A TOOL_CALL_END event can close an inner call without
++                # leaving the tool region. Identify exits from transitions.
++                if state in tool_states and transition.next_state not in tool_states:
++                    exits.add(terminal)
++            entry = (config, frozenset(terminals), frozenset(exits))
++            _remember(_CONFIG_TERMINALS_CACHE, key, entry)
++        return entry[1], entry[2]
++
++
+ def _build_drop_info(
+     config: ParserEngineConfig,
+     tokenizer,
+@@ -125,50 +225,16 @@
+     ) -> None:
+         self.config = config
+
+-        resolved_token_ids: dict[int, str] = {}
+-        if tokenizer is not None:
+-            if vocab is None:
+-                vocab = tokenizer.get_vocab()
+-            if config.token_id_terminals:
+-                for terminal_name, token_text in config.token_id_terminals.items():
+-                    tid = vocab.get(token_text)
+-                    if tid is not None:
+-                        resolved_token_ids[tid] = terminal_name
+-
+-        drop_info: _DropInfo | None = None
+-        if tokenizer is not None:
+-            drop_info = _build_drop_info(config, tokenizer)
+-
+-        lexer_shape = config.lexer_shape
+-        if drop_info is not None:
+-            resolved_token_ids.update(drop_info.extra_token_ids)
+-            lexer_shape = drop_info.lexer_shape
+-
+-        self._resolved_token_ids = resolved_token_ids
+-        self._has_drops = drop_info is not None
+-
+-        self._scanner = TokenIDScanner(
+-            resolved_token_ids,
+-            tokenizer,
++        compiled = _parser_init(config, tokenizer, vocab)
++        self._resolved_token_ids = compiled.token_ids
++        self._has_drops = compiled.has_drops
++        self._scanner = TokenIDScanner(compiled.token_ids, tokenizer)
++        self._token_id_terminal_names = frozenset(compiled.token_ids.values())
++        self._lexer = IncrementalLexer(
++            compiled.lexer_shape, content_terminal=CONTENT_TERMINAL
+         )
+-
+-        self._token_id_terminal_names: frozenset[str] = frozenset(
+-            resolved_token_ids.values()
+-        )
+-
+-        self._lexer = IncrementalLexer(lexer_shape, content_terminal=CONTENT_TERMINAL)
+-
+-        self._tool_terminals: frozenset[str] = frozenset(
+-            terminal
+-            for (state, terminal), tr in config.transitions.items()
+-            if tr.next_state in self._TOOL_STATES or state in self._TOOL_STATES
+-        )
+-        # TOOL_CALL_END may close an inner call rather than its lexical wrapper,
+-        # as in MiniMax, so identify exits from state transitions instead.
+-        self._tool_exit_terminals: frozenset[str] = frozenset(
+-            terminal
+-            for (state, terminal), tr in config.transitions.items()
+-            if state in self._TOOL_STATES and tr.next_state not in self._TOOL_STATES
++        self._tool_terminals, self._tool_exit_terminals = _config_tool_terminals(
++            config, self._TOOL_STATES
+         )
+
+         self._reasoning_markup_terminals: frozenset[str] = (
+--- a/vllm/reasoning/muse_reasoning_parser.py
++++ b/vllm/reasoning/muse_reasoning_parser.py
+@@ -23,6 +23,7 @@
+ from vllm.entrypoints.generate.base.protocol import DeltaMessage
+ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
++from vllm.parser.engine.streaming_parser_engine import get_parser_vocab
+ from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
+
+ _EOM = "<|eom|>"
+@@ -286,7 +287,7 @@
+         """Count reasoning-body tokens, excluding header and marker tokens."""
+         reasoning_recipients = ("self",) if self._glimmer_compat else (None, "self")
+         if self._marker_ids is None:
+-            vocab = self.vocab
++            vocab = get_parser_vocab(self.model_tokenizer)
+             boundaries = {vocab[m] for m in (_EOM, _EOT, "<|start|>") if m in vocab}
+             self._marker_ids = (vocab.get("<|message|>"), boundaries)
+         message_id, boundary_ids = self._marker_ids
+--- a/vllm/tool_parsers/muse_glimmer_tool_parser.py
++++ b/vllm/tool_parsers/muse_glimmer_tool_parser.py
+@@ -3,7 +3,66 @@
+
+ """Compatibility entry point for the Muse Glimmer tool parser."""
+
++import json
++import re
++from xml.sax.saxutils import escape
++
++from xgrammar import StructuralTag
++from xgrammar.structural_tag import (
++    AnyTextFormat,
++    ConstStringFormat,
++    Format,
++    OptionalFormat,
++    OrFormat,
++    SequenceFormat,
++    StarFormat,
++    TagFormat,
++    TokenFormat,
++)
++
++from vllm.entrypoints.openai.chat_completion.protocol import (
++    ChatCompletionNamedToolChoiceParam,
++    ChatCompletionRequest,
++)
++from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
++from vllm.parser.engine.streaming_parser_engine import get_parser_vocab
++from vllm.sampling_params import StructuredOutputsParams
+ from vllm.tool_parsers.muse_tool_parser import MuseToolParser
++
++_MARKERS = ["<|start|>", "<|eom|>", "<|eot|>", "<|message|>"]
++
++
++def _call(name: str, parameters: dict, message: TokenFormat) -> Format:
++    # ATEM supports explicit top-level properties in declaration order.
++    if any(
++        key in parameters
++        for key in ("$ref", "allOf", "anyOf", "oneOf", "patternProperties")
++    ):
++        raise ValueError("Glimmer forced tools need explicit top-level properties")
++    fields = parameters.get("properties", {})
++    required = set(parameters.get("required", []))
++    if not required.issubset(fields):
++        raise ValueError("Glimmer requires explicit properties for required arguments")
++    elements: list[Format] = [
++        ConstStringFormat(value=f" to={name}"),
++        message,
++        ConstStringFormat(
++            value=f'<atem:function_calls>\n<atem:invoke name="{name}">\n'
++        ),
++    ]
++    for key in fields:
++        attr = escape(key, {'"': "&quot;", "'": "&#39;"})
++        param: Format = TagFormat(
++            begin=f'<atem:parameter name="{attr}">',
++            content=AnyTextFormat(
++                excludes=[*_MARKERS, "<atem:", "</atem:invoke", "</atem:function_calls"]
++            ),
++            end="</atem:parameter>",
++        )
++        param = SequenceFormat(elements=[param, ConstStringFormat(value="\n")])
++        elements.append(param if key in required else OptionalFormat(content=param))
++    elements.append(ConstStringFormat(value="</atem:invoke>\n</atem:function_calls>"))
++    return SequenceFormat(elements=elements)
+
+
+ class MuseGlimmerToolParser(MuseToolParser):
+@@ -11,3 +70,67 @@
+     _glimmer_compat = True
+     _reasoning_recipients = ("self",)
+     _content_recipients = (None, "user", "commentary")
++
++    def adjust_request(
++        self, request: ChatCompletionRequest | ResponsesRequest
++    ) -> ChatCompletionRequest | ResponsesRequest:
++        request = super().adjust_request(request)
++        if not isinstance(request, ChatCompletionRequest):
++            return request
++        choice = request.tool_choice
++        named = isinstance(choice, ChatCompletionNamedToolChoiceParam)
++        if choice != "required" and not named:
++            return request
++        if request.extract_structured_outputs() is not None:
++            raise ValueError(
++                "Cannot combine forced Glimmer calls with structured output"
++            )
++        if request.continue_final_message or not request.add_generation_prompt:
++            raise ValueError("Glimmer forced calls need a fresh assistant turn")
++
++        vocab = get_parser_vocab(self.model_tokenizer)
++        message = TokenFormat(token=vocab["<|message|>"])
++        calls: list[Format] = []
++        for tool in request.tools or []:
++            fn = tool.function
++            if named and fn.name != choice.function.name:
++                continue
++            if fn.name in self._non_tool_recipients or not re.fullmatch(
++                r"[\w.-]+", fn.name, re.ASCII
++            ):
++                raise ValueError("Invalid Glimmer tool recipient")
++            calls.append(_call(fn.name, fn.parameters or {}, message))
++        if not calls:
++            raise ValueError("No matching Glimmer tool")
++        output = calls[0] if len(calls) == 1 else OrFormat(elements=calls)
++        self._frame(request, vocab, message, output)
++        return request
++
++    def _frame(
++        self,
++        request: ChatCompletionRequest,
++        vocab: dict[str, int],
++        message: TokenFormat,
++        output: Format,
++    ) -> None:
++        # The template has already emitted <|start|>assistant. Constrain
++        # from token zero so a to=user answer cannot bypass a forced call.
++        thinking = SequenceFormat(
++            elements=[
++                ConstStringFormat(value=" to=self"),
++                TagFormat(
++                    begin=message,
++                    content=AnyTextFormat(excludes=_MARKERS),
++                    end=TokenFormat(token=vocab["<|eom|>"]),
++                ),
++                TokenFormat(token=vocab["<|start|>"]),
++                ConstStringFormat(value="assistant"),
++            ]
++        )
++        tag = StructuralTag(
++            format=SequenceFormat(elements=[StarFormat(content=thinking), output])
++        )
++        request.structured_outputs = StructuredOutputsParams(
++            structural_tag=json.dumps(tag.model_dump())
++        )
++        request._grammar_from_parser = True
+--- a/vllm/tool_parsers/muse_tool_parser.py
++++ b/vllm/tool_parsers/muse_tool_parser.py
+@@ -38,6 +38,8 @@
+
+ import json
+ from collections.abc import Iterator, Sequence
++from dataclasses import dataclass
++from xml.sax.saxutils import unescape
+
+ import regex as re
+ from openai.types.responses import ToolChoiceCustom, ToolChoiceFunction
+@@ -95,15 +97,122 @@
+ # "<|start|>assistant", so the model's first emitted text is " to=self<|message|>").
+ _OPEN_TAIL_TO_RE = re.compile(r"[^\S\n]+to=[A-Za-z0-9_.\-]*$")
+
+-# --- Tool-call extraction (unchanged from MUSE_GLIMMER_RESPONSE_SCHEMA) -------------
+-_INVOKE_RE = re.compile(r"(<atem:invoke\b.*?</atem:invoke>)", re.DOTALL)
+-# `[^<>]` stops each attribute scan at the next tag, keeping the match linear.
+-_NAME_RE = re.compile(r'<atem:invoke\b[^<>]*?\bname="([^"]+)"')
+-_PARAM_RE = re.compile(
+-    r'<atem:parameter\b[^<>]*?\bname="(?P<key>[^"]+)"[^<>]*?>(?P<value>.*?)</atem:parameter>',
+-    re.DOTALL,
++_INVOKE_OPEN_RE = re.compile(r"<atem:invoke(?=[\s>])[^<>]*>")
++_INVOKE_PART_RE = re.compile(
++    r"<atem:invoke(?=[\s>])[^<>]*>|<atem:parameter(?=[\s>])[^<>]*>|</atem:invoke>"
+ )
++_NAME_RE = re.compile(r'\sname="([^"]*)"')
++_PARAM_CLOSE = "</atem:parameter>"
++_INVOKE_CLOSE = "</atem:invoke>"
++_VALUE_END_RE = re.compile(f"{_PARAM_CLOSE}|{_INVOKE_CLOSE}")
+ _FUNCTION_CALLS_OPEN = "<atem:function_calls>"
++
++
++@dataclass(slots=True)
++class _Invoke:
++    offset: int
++    name: str
++    parameters: list[tuple[str, str]]
++    open_parameter: tuple[str, str] | None = None
++    closed: bool = False
++
++
++def _scan_invokes(body: str, open_body: bool) -> Iterator[_Invoke]:
++    """Scan one tool message. A new invoke outside a value starts a new call."""
++    pos = 0
++    while opening := _INVOKE_OPEN_RE.search(body, pos):
++        name = _NAME_RE.search(opening[0])
++        pos = opening.end()
++        invoke = _Invoke(opening.start(), name[1] if name else "", [])
++        while part := _INVOKE_PART_RE.search(body, pos):
++            tag = part[0]
++            if tag.startswith("<atem:invoke"):
++                pos = part.start()
++                break
++            pos = part.end()
++            if tag == _INVOKE_CLOSE:
++                invoke.closed = True
++                break
++
++            key = _NAME_RE.search(tag)
++            if key is None:
++                continue
++            # Decode exactly one layer, matching the template's escaped attributes.
++            key = unescape(key[1], {"&quot;": '"', "&#39;": "'", "&apos;": "'"})
++            end = _VALUE_END_RE.search(body, pos)
++            if end is None:
++                if open_body:
++                    invoke.open_parameter = (key, _safe_open_value(body[pos:]))
++                pos = len(body)
++                if open_body and invoke.name:
++                    yield invoke
++                break
++            raw = body[pos : end.start()]
++            pos = end.end()
++            if end[0] == _INVOKE_CLOSE:
++                # A final parameter sometimes omits its close tag.
++                invoke.parameters.append((key, raw.removesuffix("\n")))
++                invoke.closed = True
++                break
++            invoke.parameters.append((key, raw))
++        else:
++            if open_body and invoke.name:
++                yield invoke
++            return
++        if invoke.closed and invoke.name:
++            yield invoke
++
++
++@dataclass(slots=True)
++class _StreamCall:
++    index: int
++    name: str
++    parameter_count: int = 0
++    string_chars: int | None = None
++    closed: bool = False
++
++    def append_arguments(self, invoke: _Invoke, types: ParameterTypes) -> str:
++        props, extra = types
++        parts: list[str] = []
++        for key, raw in invoke.parameters[self.parameter_count :]:
++            if self.string_chars is not None:
++                parts.extend((_json_string_content(raw[self.string_chars :]), '"'))
++                self.string_chars = None
++            else:
++                value = convert_value(raw, props.get(key, extra), _decode_value)
++                parts.append(self._start_member(key) + json.dumps(value, ensure_ascii=False))
++            self.parameter_count += 1
++        if invoke.open_parameter is not None:
++            key, raw = invoke.open_parameter
++            if props.get(key, extra) == {"string"}:
++                if self.string_chars is None:
++                    parts.extend((self._start_member(key), '"'))
++                emitted = self.string_chars or 0
++                parts.append(_json_string_content(raw[emitted:]))
++                # A partial channel header can hold back already emitted whitespace.
++                self.string_chars = max(emitted, len(raw))
++        if invoke.closed:
++            parts.append("}" if self.parameter_count else "{}")
++            self.closed = True
++        return "".join(parts)
++
++    def _start_member(self, key: str) -> str:
++        prefix = ", " if self.parameter_count else "{"
++        return prefix + json.dumps(key, ensure_ascii=False) + ": "
++
++
++def _json_string_content(text: str) -> str:
++    return json.dumps(text, ensure_ascii=False)[1:-1]
++
++
++def _safe_open_value(text: str) -> str:
++    # Hold a split close tag and one newline that may belong to a missing
++    # parameter close. Message framing can also straddle chunks.
++    for marker in (_PARAM_CLOSE, _INVOKE_CLOSE):
++        for size in range(min(len(text), len(marker) - 1), 0, -1):
++            if text.endswith(marker[:size]):
++                return _safe_open_body(text[:-size]).removesuffix("\n")
++    return _safe_open_body(text).removesuffix("\n")
+
+
+ def _decode_value(raw: str):
+@@ -211,7 +320,7 @@
+         # instance state is per-stream.
+         self._streamed_content_len: int = 0
+         self._streamed_reasoning_len: int = 0
+-        self._emitted_tool_calls: int = 0
++        self._stream_calls: dict[tuple[int, int], _StreamCall] = {}
+
+     def adjust_request(
+         self, request: ChatCompletionRequest | ResponsesRequest
+@@ -254,30 +363,14 @@
+     # ---------------- channel selection ----------------
+
+     @classmethod
+-    def _tool_channel_text(cls, text: str) -> str:
+-        """Concatenate the bodies of messages addressed to a tool.
+-
+-        Falls back to the whole text when no message header is present at all --
+-        that means the framing never reached us (`skip_special_tokens` was on,
+-        or the chunk carrying the header was dropped upstream), and scanning
+-        everything is strictly better than returning nothing.
+-        """
+-        bodies = [
+-            body
+-            for rcpt, body, _closed in _iter_messages(text)
+-            if rcpt is not None and rcpt not in cls._non_tool_recipients
+-        ]
+-        if bodies:
+-            return "\n".join(bodies)
+-        if _MSG_HEADER_RE.search(text) is None and (
+-            _FUNCTION_CALLS_OPEN in text or "<atem:invoke" in text
+-        ):
+-            logger.warning(
+-                "Muse: ATEM markup with no channel framing; "
+-                "is skip_special_tokens enabled upstream?"
+-            )
+-            return text
+-        return ""
++    def _tool_bodies(cls, text: str) -> Iterator[tuple[int, str, bool]]:
++        messages = list(_iter_messages(text))
++        for index, (recipient, body, closed) in enumerate(messages):
++            if recipient is not None and recipient not in cls._non_tool_recipients:
++                yield index, body, not closed and index == len(messages) - 1
++        # The channel framing may have been stripped upstream.
++        if not messages and ("<atem:invoke" in text or _FUNCTION_CALLS_OPEN in text):
++            yield 0, text, True
+
+     @classmethod
+     def _visible_channels(
+@@ -312,7 +405,9 @@
+     # ---------------- tool name binding ----------------
+
+     @staticmethod
+-    def _registered_names(request: ChatCompletionRequest | None) -> set[str]:
++    def _registered_names(
++        request: ChatCompletionRequest | ResponsesRequest | None,
++    ) -> set[str]:
+         """Names of the tools the client registered on this request."""
+         names: set[str] = set()
+         tools = getattr(request, "tools", None) if request is not None else None
+@@ -371,35 +466,14 @@
+         )
+         return emitted
+
+-    @classmethod
+-    def _parse_tool_calls(
+-        cls,
+-        text: str,
+-        registered: set[str] | None = None,
+-        types: dict[str, ParameterTypes] | None = None,
+-    ) -> list[ToolCall]:
+-        registered = registered or set()
+-        scoped = cls._tool_channel_text(text)
+-        tool_calls: list[ToolCall] = []
+-        for invoke in _INVOKE_RE.findall(scoped):
+-            name_m = _NAME_RE.search(invoke)
+-            if not name_m:
+-                continue
+-            name = cls._normalize_name(name_m.group(1), registered)
+-            props, extra = (types or {}).get(name, ({}, None))
+-            args: dict = {}
+-            for pm in _PARAM_RE.finditer(invoke):
+-                key, raw = pm.group("key"), pm.group("value")
+-                args[key] = convert_value(raw, props.get(key, extra), _decode_value)
+-            tool_calls.append(
+-                ToolCall(
+-                    function=FunctionCall(
+-                        name=name,
+-                        arguments=json.dumps(args, ensure_ascii=False),
+-                    )
+-                )
+-            )
+-        return tool_calls
++    @staticmethod
++    def _selected_name(request: ChatCompletionRequest | ResponsesRequest) -> str | None:
++        choice = request.tool_choice
++        if isinstance(choice, ChatCompletionNamedToolChoiceParam):
++            return choice.function.name
++        if isinstance(choice, (ToolChoiceFunction, ToolChoiceCustom)):
++            return choice.name
++        return None
+
+     @classmethod
+     def _extract_content(cls, text: str) -> str | None:
+@@ -415,7 +489,7 @@
+     # ---------------- non-streaming ----------------
+
+     def extract_tool_calls(
+-        self, model_output: str, request: ChatCompletionRequest
++        self, model_output: str, request: ChatCompletionRequest | ResponsesRequest
+     ) -> ExtractedToolCallInformation:
+         if (
+             _FUNCTION_CALLS_OPEN not in model_output
+@@ -428,29 +502,38 @@
+             )
+         try:
+             registered = self._registered_names(request)
+-            tool_calls = self._parse_tool_calls(
+-                model_output, registered, self._parameter_types(request)
++            types = self._parameter_types(request)
++            selected = self._selected_name(request)
++            calls: list[ToolCall] = []
++            consumed = False
++            for _, body, _ in self._tool_bodies(model_output):
++                if _FUNCTION_CALLS_OPEN in body or "<atem:invoke" in body:
++                    consumed = True
++                for invoke in _scan_invokes(body, open_body=False):
++                    name = self._normalize_name(invoke.name, registered)
++                    if selected is not None and name != selected:
++                        continue
++                    props, extra = types.get(name, ({}, None))
++                    args = {
++                        key: convert_value(raw, props.get(key, extra), _decode_value)
++                        for key, raw in invoke.parameters
++                    }
++                    calls.append(
++                        ToolCall(
++                            function=FunctionCall(
++                                name=name, arguments=json.dumps(args, ensure_ascii=False)
++                            )
++                        )
++                    )
++            # Consume tool markup even when truncation or a named choice
++            # leaves no calls to return.
++            content = (
++                self._visible_channels(model_output)[0] or None
++                if consumed
++                else self._extract_content(model_output)
+             )
+-            if not tool_calls:
+-                # A tool block was opened but no COMPLETE
+-                # <atem:invoke>...</atem:invoke> parsed -- typically a truncated
+-                # call (finish_reason='length'/abort). Log it: silently
+-                # returning "no tool call" here is indistinguishable from the
+-                # model choosing not to call one, which makes this failure mode
+-                # invisible in production.
+-                logger.warning(
+-                    "Muse: tool channel opened but no complete <atem:invoke> "
+-                    "parsed (truncated tool call?); returning content only."
+-                )
+-                return ExtractedToolCallInformation(
+-                    tools_called=False,
+-                    tool_calls=[],
+-                    content=self._extract_content(model_output),
+-                )
+             return ExtractedToolCallInformation(
+-                tools_called=True,
+-                tool_calls=tool_calls,
+-                content=self._extract_content(model_output),
++                tools_called=consumed, tool_calls=calls, content=content
+             )
+         except Exception:
+             logger.exception("Error extracting Muse ATEM tool calls.")
+@@ -483,43 +566,18 @@
+         previous_token_ids: Sequence[int],
+         current_token_ids: Sequence[int],
+         delta_token_ids: Sequence[int],
+-        request: ChatCompletionRequest,
++        request: ChatCompletionRequest | ResponsesRequest,
+     ) -> DeltaMessage | None:
+-        """Incremental ATEM streaming for tool calls AND content.
+-
+-        This parser owns every delta once reasoning has ended: in
+-        vllm/parser/abstract_parser.py::parse_delta the "pass through as
+-        content" fallback is guarded by `not self._in_tool_call_phase(state)`,
+-        and `_in_tool_call_phase` is simply `tool_parser is not None and
+-        state.reasoning_ended`. So with a tool parser loaded that fallback is
+-        dead code, and returning None here DISCARDS the delta. Anything we do
+-        not emit -- including the `to=user` final answer -- never reaches the
+-        client. Hence content is emitted here, not left to the reasoning parser.
+-
+-        Tool calls are surfaced only when an `<atem:invoke>` block becomes
+-        complete: the XML is opaque until closed and Muse parameters are not
+-        incremental JSON, so there is nothing meaningful to stream before then.
+-        """
++        """Stream ATEM as JSON argument deltas and carry later visible channels."""
+         if not previous_text:
+-            # First delta of the tool phase (parse_delta resets previous_text
+-            # to "" when it hands the stream over). Reset the cursors.
+             self._streamed_content_len = 0
+             self._streamed_reasoning_len = 0
+-            self._emitted_tool_calls = 0
++            self._stream_calls.clear()
+
+         try:
+             registered = self._registered_names(request)
+-            # Only parse on the delta that completes an `</atem:invoke>` (the window
+-            # also covers a closing tag split across deltas).
+-            close = "</atem:invoke>"
+-            tail = current_text[max(0, len(previous_text) - len(close) + 1) :]
+-            calls = (
+-                self._parse_tool_calls(
+-                    current_text, registered, self._parameter_types(request)
+-                )
+-                if close in tail
+-                else []
+-            )
++            types = self._parameter_types(request)
++            selected = self._selected_name(request)
+             content, reasoning, content_open, reasoning_open = self._visible_channels(
+                 current_text, json_answer=self._glimmer_json_answer(request)
+             )
+@@ -535,27 +593,44 @@
+             reasoning_delta = reasoning[self._streamed_reasoning_len :]
+
+             tool_deltas: list[DeltaToolCall] = []
+-            for i in range(self._emitted_tool_calls, len(calls)):
+-                fn = calls[i].function
+-                tool_deltas.append(
+-                    DeltaToolCall(
+-                        index=i,
+-                        type="function",
+-                        id=make_tool_call_id(),
+-                        function=DeltaFunctionCall(
+-                            name=fn.name,
+-                            arguments=fn.arguments,
+-                        ).model_dump(exclude_none=True),
++            for message_index, body, open_body in self._tool_bodies(current_text):
++                for invoke in _scan_invokes(body, open_body):
++                    key = (message_index, invoke.offset)
++                    state = self._stream_calls.get(key)
++                    new = state is None
++                    if state is None:
++                        if not (invoke.closed or invoke.parameters or invoke.open_parameter):
++                            continue
++                        name = self._normalize_name(invoke.name, registered)
++                        if selected is not None and name != selected:
++                            continue
++                        state = _StreamCall(len(self._stream_calls), name)
++                    if state.closed:
++                        continue
++                    args = state.append_arguments(
++                        invoke, types.get(state.name, ({}, None))
+                     )
+-                )
++                    # A bare opener can be abandoned before any arguments
++                    # arrive. Wait for a JSON fragment or a completed empty call.
++                    if new and args:
++                        self._stream_calls[key] = state
++                    if args:
++                        tool_deltas.append(
++                            DeltaToolCall(
++                                index=state.index,
++                                type="function" if new else None,
++                                id=make_tool_call_id() if new else None,
++                                function=DeltaFunctionCall(
++                                    name=state.name if new else None, arguments=args or None
++                                ),
++                            )
++                        )
+
+             if not content_delta and not reasoning_delta and not tool_deltas:
+                 return None
+
+             self._streamed_content_len = len(content)
+             self._streamed_reasoning_len = len(reasoning)
+-            # Never walk back, since `calls` is empty on non-parsing deltas.
+-            self._emitted_tool_calls = max(self._emitted_tool_calls, len(calls))
+
+             message = DeltaMessage()
+             if content_delta:
