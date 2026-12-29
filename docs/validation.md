@@ -251,6 +251,26 @@ The checkpoint uses MXFP8 for the ViT attention projections and the second MLP
 projection. vLLM's default SM120 route selects FlashInfer CUTLASS explicitly.
 The cuDNN ranking backport applies to FlashInfer calls with `backend="auto"`.
 
+## Check opt-in NVFP4 attention projections
+
+Run under a GPU queue grant with the candidate image tag in `IMAGE` and the
+installed Muse checkpoint path in `MODEL_DIR`.
+
+```bash
+docker run --rm --gpus all --network none \
+  -v "$PWD:/repo:ro" -v "$MODEL_DIR:/model:ro" -e MODEL_DIR=/model \
+  -w /repo --entrypoint python3 "$IMAGE" \
+  -B -m pytest -p no:cacheprovider -v tests/test_nvfp4_attn_w4a8_prefill.py \
+  tests/test_dflash2_two_stage_head.py tests/test_sm120_fusions.py
+```
+
+With `NVFP4_ATTN_PREFILL_MODE=w4a8_2pass`, the packed QKV and output
+projections use BF16 activations for up to 64 rows. Above 64 rows they use
+two calibration-free FP4 terms with a shared NVFP4 weight layout. The cutoff
+counts rows passed to the projection, including graph padding and batched
+speculative verification. The tests cover the cutoff, numerical accuracy,
+zero-copy weight storage and CUDA graph replay.
+
 ## Test the SM120 native NVFP4 prefill kernel on GPU
 
 ```bash

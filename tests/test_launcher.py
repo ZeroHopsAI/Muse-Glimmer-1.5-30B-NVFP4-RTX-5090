@@ -257,6 +257,18 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(config, {"linear_backend_per_quant": {"nvfp4_w4a16": backend}})
         self.launch(fail="NVFP4_W4A16_BACKEND", NVFP4_W4A16_BACKEND="flashinfer_b12x")
 
+    def test_nvfp4_attention_prefill_mode(self):
+        flag = "VLLM_MUSE_NVFP4_ATTN_PREFILL_MODE"
+        self.assertIn(f"{flag}=w4a16", self.launch())
+        for mode in ("w4a16", "w4a8_2pass"):
+            with self.subTest(mode=mode):
+                args = self.launch(NVFP4_ATTN_PREFILL_MODE=mode)
+                self.assertIn(f"{flag}={mode}", args)
+                self.assertNotIn("--kernel-config", args)
+        self.launch(fail="NVFP4_ATTN_PREFILL_MODE must be", NVFP4_ATTN_PREFILL_MODE="invalid")
+        self.launch(fail="conflicts with NVFP4_W4A16_BACKEND=marlin",
+                    NVFP4_ATTN_PREFILL_MODE="w4a8_2pass", NVFP4_W4A16_BACKEND="marlin")
+
     def test_nvfp4_backend_overrides_share_a_kernel_config(self):
         args = self.launch(NVFP4_MLP_BACKEND="flashinfer_b12x", NVFP4_W4A16_BACKEND="marlin")
         self.assertEqual(args.count("--kernel-config"), 1)
