@@ -88,6 +88,13 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(spec["rejection_sample_method"], "block")
         self.assertEqual(spec["draft_sample_method"], "probabilistic")
 
+    def test_dflash_two_stage_head(self):
+        flag = "VLLM_MUSE_DFLASH_TWO_STAGE_HEAD"
+        for options, value in (({}, "1"), ({"DFLASH_TWO_STAGE_HEAD": "0"}, "0")):
+            args = self.launch(**options)
+            self.assertIn(("-e", f"{flag}={value}"), zip(args, args[1:]))
+        self.launch(fail="DFLASH_TWO_STAGE_HEAD must be 0 or 1", DFLASH_TWO_STAGE_HEAD="yes")
+
     def test_pytorch_cuda_alloc_conf_default(self):
         args = self.launch()
         self.assertIn(("-e", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"), zip(args, args[1:]))

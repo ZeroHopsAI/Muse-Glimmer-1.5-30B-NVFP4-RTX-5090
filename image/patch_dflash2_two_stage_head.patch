@@ -1,0 +1,59 @@
+diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -17,6 +17,7 @@
+ from vllm.utils.torch_utils import direct_register_custom_op
+ from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+ 
++from .muse_dflash2_head import prepare_head, try_candidates
+ from .qwen3_dflash import (
+     DFlashQwen3DecoderLayer,
+     DFlashQwen3ForCausalLM,
+@@ -692,9 +693,25 @@
+             soft_cap=softcap if softcap > 0 else None,
+         )
+ 
++    def prepare_two_stage_head(self) -> None:
++        self._two_stage_head = prepare_head(
++            self.lm_head,
++            self.candidate_logits_processor,
++            self.model.candidate_selector.top_k,
++        )
++
+     def compute_candidates(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+-        return self.candidate_logits_processor.get_top_k_tokens(
+-            self.lm_head, hidden_states, self.model.candidate_selector.top_k
+-        )
++        processor = self.candidate_logits_processor
++        k = self.model.candidate_selector.top_k
++        screened = try_candidates(
++            getattr(self, "_two_stage_head", None),
++            self.lm_head,
++            processor,
++            hidden_states,
++            k,
++        )
++        if screened is not None:
++            return screened
++        return processor.get_top_k_tokens(self.lm_head, hidden_states, k)
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+--- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
+@@ -219,6 +219,15 @@
+             self.max_num_reqs, self.num_speculative_steps, self.top_k, device
+         )
+ 
++    def load_draft_model(
++        self, target_model: torch.nn.Module, target_attn_layer_names: set[str]
++    ) -> torch.nn.Module:
++        model = super().load_draft_model(target_model, target_attn_layer_names)
++        prepare = getattr(model, "prepare_two_stage_head", None)
++        if prepare is not None and not self.context_kv_only:
++            prepare()
++        return model
++
+     def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
+         # fp32 so the walk and the rejection that checks it read the same
+         # distribution; -inf because the cache kernel writes only the K

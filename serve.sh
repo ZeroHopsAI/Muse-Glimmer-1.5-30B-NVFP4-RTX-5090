@@ -18,6 +18,7 @@ NVFP4_SPLIT_KV_MIN_TOKENS="${NVFP4_SPLIT_KV_MIN_TOKENS:-0}"
 NVFP4_NATIVE_PREFILL="${NVFP4_NATIVE_PREFILL:-2}"
 SPLIT_SWA="${SPLIT_SWA:-0}"
 SM120_FUSIONS="${SM120_FUSIONS:-1}"
+DFLASH_TWO_STAGE_HEAD="${DFLASH_TWO_STAGE_HEAD:-1}"
 NVFP4_MLP_BACKEND="${NVFP4_MLP_BACKEND:-auto}"
 NVFP4_W4A16_BACKEND="${NVFP4_W4A16_BACKEND:-auto}"
 GLP_VECTOR="${GLP_VECTOR:-}"
@@ -42,6 +43,7 @@ fi
 [[ "$NVFP4_NATIVE_PREFILL" =~ ^[012]$ ]] || die "NVFP4_NATIVE_PREFILL must be 0, 1, or 2"
 [[ "$SPLIT_SWA" =~ ^[01]$ ]] || die "SPLIT_SWA must be 0 or 1"
 [[ "$SM120_FUSIONS" =~ ^[01]$ ]] || die "SM120_FUSIONS must be 0 or 1"
+[[ "$DFLASH_TWO_STAGE_HEAD" =~ ^[01]$ ]] || die "DFLASH_TWO_STAGE_HEAD must be 0 or 1"
 [[ "$NVFP4_MLP_BACKEND" =~ ^(auto|flashinfer_cutlass|flashinfer_b12x)$ ]] || die "NVFP4_MLP_BACKEND must be auto, flashinfer_cutlass or flashinfer_b12x"
 [[ "$NVFP4_W4A16_BACKEND" =~ ^(auto|marlin|humming)$ ]] || die "NVFP4_W4A16_BACKEND must be auto, marlin or humming"
 [[ "$GLP_STEERING" =~ ^[01]$ ]] || die "GLP_STEERING must be 0 or 1"
@@ -225,5 +227,6 @@ exec docker run --rm --name "muse-glimmer-1.5-$PORT-$$" \
   -e VLLM_MUSE_NVFP4_NATIVE_PREFILL="$NVFP4_NATIVE_PREFILL" \
   -e VLLM_MUSE_SPLIT_SWA="$SPLIT_SWA" \
   -e VLLM_MUSE_SM120_FUSIONS="$SM120_FUSIONS" \
+  -e VLLM_MUSE_DFLASH_TWO_STAGE_HEAD="$DFLASH_TWO_STAGE_HEAD" \
   "${DOCKER_ENV[@]}" \
   "$IMAGE" "${ARGS[@]}"
