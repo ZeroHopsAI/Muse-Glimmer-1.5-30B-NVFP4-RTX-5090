@@ -107,3 +107,18 @@ RUN set -eux; \
       "${SITE_PACKAGES}/flashinfer/gemm/gemm_base.py" \
       "${SITE_PACKAGES}/flashinfer/xqa.py"; \
     rm -f /tmp/patch_*.py /tmp/patch_*.patch /tmp/sm120_nvfp4_prefill.cu /tmp/muse_sm120_fusions.cu /tmp/muse_dflash2_head.cu
+
+COPY patch_spec_sampler_xqa_warmup.patch /tmp/
+RUN set -eux; \
+    SITE_PACKAGES="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
+    patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_spec_sampler_xqa_warmup.patch; \
+    python3 -m py_compile \
+      "${SITE_PACKAGES}/vllm/v1/attention/backends/flashinfer.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/model_runner.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/sample/sampler.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/sample/topk_topp_triton.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/draft_early_exit.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py" \
+      "${SITE_PACKAGES}/vllm/v1/worker/gpu/spec_decode/utils.py"; \
+    rm /tmp/patch_spec_sampler_xqa_warmup.patch

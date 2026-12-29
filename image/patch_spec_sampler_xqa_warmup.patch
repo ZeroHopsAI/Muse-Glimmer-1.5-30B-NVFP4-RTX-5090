@@ -1,0 +1,456 @@
+diff --git a/vllm/v1/attention/backends/flashinfer.py b/vllm/v1/attention/backends/flashinfer.py
+index 7ff8a43..f003f09 100644
+--- a/vllm/v1/attention/backends/flashinfer.py
++++ b/vllm/v1/attention/backends/flashinfer.py
+@@ -17,7 +17,7 @@ from vllm.v1.attention.backends.muse_sm120_nvfp4_prefill import (
+ from dataclasses import dataclass, fields
+ from enum import Enum
+ from functools import partial
+-from typing import ClassVar
++from typing import Any, ClassVar
+ 
+ import numpy as np
+ import torch
+@@ -58,6 +58,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+     kFp8StaticTensorSym,
+     kNvfp4Dynamic,
+ )
++from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
+ from vllm.platforms import current_platform
+ from vllm.platforms.interface import DeviceCapability
+ from vllm.triton_utils import tl, triton
+@@ -302,6 +303,104 @@ def _make_xqa_ragged_draft_block_mask(
+     return _pack_draft_block_bool_mask(bool_mask, num_packed)
+ 
+ 
++class FlashInferNVFP4XQADecodeKernel(
++    VllmJitKernel["FlashInferNVFP4XQADecodeKernel.CompileKey"]
++):
++    """Warm every FlashInfer NVFP4 XQA decode kernel variant at startup.
++
++    Each speculative query width builds its own JIT module, so intermediate
++    widths not hit during warmup would otherwise compile on the first matching
++    request.
++    """
++
++    @dataclass(frozen=True, slots=True)
++    class CompileKey:
++        q_dtype: torch.dtype
++        num_qo_heads: int
++        num_kv_heads: int
++        head_dim: int
++        page_size: int
++        kv_layout: str
++        use_sliding_window: bool
++        q_len: int
++        ragged: bool
++
++    def get_warmup_keys(
++        self,
++        *,
++        use_sliding_windows: tuple[bool, ...],
++        max_q_len: int,
++        **kwargs: Any,
++    ) -> list[CompileKey]:
++        return [
++            self.CompileKey(
++                use_sliding_window=use_sliding_window,
++                q_len=q_len,
++                ragged=ragged,
++                **kwargs,
++            )
++            for use_sliding_window in use_sliding_windows
++            for q_len in range(1, max_q_len + 1)
++            for ragged in ((False, True) if q_len > 1 else (False,))
++        ]
++
++    def compile(self, compile_key: CompileKey) -> None:
++        key = compile_key
++        device = torch.device("cuda", torch.accelerator.current_device_index())
++        # Include one 1-token request alongside a full-width request for ragged Q.
++        q_lens = [key.q_len, 1 if key.ragged else key.q_len]
++        num_pages = cdiv(key.q_len, key.page_size)
++        kv_shape = (
++            num_pages,
++            2 * key.num_kv_heads,
++            key.page_size,
++            nvfp4_kv_cache_full_dim(key.head_dim),
++        )
++        if key.kv_layout == "NHD":
++            pages = torch.zeros(
++                (kv_shape[0], kv_shape[2], kv_shape[1], kv_shape[3]),
++                dtype=torch.uint8,
++                device=device,
++            ).transpose(1, 2)
++        else:
++            pages = torch.zeros(kv_shape, dtype=torch.uint8, device=device)
++        kv, sf, kv_layout = _nvfp4_kv_views(pages, key.num_kv_heads, key.head_dim)
++        query_shape = (sum(q_lens), key.num_qo_heads, key.head_dim)
++        mask = q_cu_seq_lens = None
++        if key.ragged:
++            mask = _make_xqa_ragged_draft_block_mask(
++                torch.tensor(q_lens), key.q_len, True, device
++            )
++            q_cu_seq_lens = torch.tensor(
++                [0, q_lens[0], sum(q_lens)], dtype=torch.int32, device=device
++            )
++        elif key.q_len > 1:
++            mask = _make_xqa_draft_block_mask(key.q_len, True, device)
++            mask = mask.expand(len(q_lens), -1, -1).contiguous()
++        flashinfer_xqa_batch_decode_with_kv_cache(
++            query=torch.zeros(query_shape, dtype=key.q_dtype, device=device),
++            kv_cache=kv,
++            kv_cache_sf=sf,
++            kv_layout=kv_layout,
++            workspace_buffer=_get_trtllm_workspace_buffer(),
++            block_tables=torch.zeros(
++                len(q_lens), num_pages, dtype=torch.int32, device=device
++            ),
++            seq_lens=torch.full(
++                (len(q_lens),), key.q_len, dtype=torch.int32, device=device
++            ),
++            max_seq_len=key.q_len,
++            window_left=0 if key.use_sliding_window else -1,
++            q_len_per_req=key.q_len,
++            mask=mask,
++            q_cu_seq_lens=q_cu_seq_lens,
++        )
++        torch.accelerator.synchronize()
++
++
++_FLASHINFER_NVFP4_XQA_DECODE_KERNEL = FlashInferNVFP4XQADecodeKernel()
++
++
+ def _fill_mixed_causal_metadata(
+     query_start_loc: torch.Tensor,
+     seq_lens: torch.Tensor,
+@@ -1384,6 +1483,23 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
+                 "sinks, please use trtllm on blackwell or flash attention on "
+                 "earlier GPUs."
+             )
++        if (
++            self.use_xqa
++            and self.is_kvcache_nvfp4
++            and vllm_config.kernel_config.enable_jit_warmup
++        ):
++            _FLASHINFER_NVFP4_XQA_DECODE_KERNEL.register_warmup(
++                q_dtype=self.q_data_type_decode,
++                num_qo_heads=self.num_qo_heads,
++                num_kv_heads=self.num_kv_heads,
++                head_dim=self.head_dim,
++                page_size=self.page_size,
++                kv_layout=get_flashinfer_layout_string(self.kv_cache_layout),
++                use_sliding_windows=tuple(
++                    sorted({p.window_left >= 0 for p in per_layer_parameters.values()})
++                ),
++                max_q_len=self.reorder_batch_threshold,
++            )
+ 
+         layers = vllm_config.compilation_config.static_forward_context
+         self.use_doc_segments = any(
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 1d56340..8b87ec9 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -210,6 +210,7 @@ from vllm.v1.worker.gpu.spec_decode.tree_rejection_sampler import (
+ from vllm.v1.worker.gpu.spec_decode.utils import (
+     DraftTokensHandler,
+     get_drafter_hidden_states,
++    get_num_drafted_and_verified,
+ )
+ from vllm.v1.worker.gpu.states import RequestState
+ from vllm.v1.worker.gpu.structured_outputs import StructuredOutputsWorker
+@@ -2721,17 +2722,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         counts = self.model_state.take_draft_counts(input_batch)
+         if counts is not None:
+             return counts
+-        draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+-        # -1 marks a draft slot without a draft token.
+-        num_drafted = (draft_tokens != -1).sum(dim=-1)
+-        if self.draft_early_exit is not None:
+-            num_drafted = self.draft_early_exit.clamp_num_drafted(
+-                num_drafted, input_batch.idx_mapping
+-            )
+-        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+-        num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
+-        num_verified = torch.minimum(num_in_forward, num_drafted)
+-        return num_drafted, num_verified
++        return get_num_drafted_and_verified(
++            self.req_states.draft_tokens,
++            input_batch.idx_mapping,
++            input_batch.cu_num_logits,
++            self.model_state.num_new_sampled_tokens_per_step,
++            max_drafted=(
++                self.draft_early_exit.num_drafted_per_req
++                if self.draft_early_exit is not None
++                else None
++            ),
++        )
+ 
+     def take_draft_token_ids(self) -> DraftTokenIds | None:
+         return self.draft_tokens_handler.get_draft_tokens()
+diff --git a/vllm/v1/worker/gpu/sample/sampler.py b/vllm/v1/worker/gpu/sample/sampler.py
+index 656ed95..10318f1 100644
+--- a/vllm/v1/worker/gpu/sample/sampler.py
++++ b/vllm/v1/worker/gpu/sample/sampler.py
+@@ -160,6 +160,7 @@ class Sampler:
+             expanded_local_pos,
+             seq_lens_upper_bound_np,
+             return_logprobs=logprobs_dims is not None,
++            in_place=True,
+         )
+ 
+         if self.trace_replay_state is not None:
+@@ -234,15 +235,24 @@ class Sampler:
+         expanded_local_pos: torch.Tensor,
+         seq_lens_upper_bound_np: np.ndarray,
+         skip_top_k_top_p: bool = False,
++        in_place: bool = False,
+     ) -> torch.Tensor:
++        """Apply the sampling parameters to `logits`. With `in_place`, the
++        caller does not read `logits` again, so contiguous FP32 logits are
++        processed without a copy."""
+         if not np.any(self.needs_logits_processing[idx_mapping_np]):
+             return logits
+ 
+-        # Copy logits to a new FP32 tensor. It must be contiguous even for one
+-        # row: Triton specializes the sampling kernels on the row stride.
+-        logits = torch.empty_like(
+-            logits, dtype=torch.float32, memory_format=torch.contiguous_format
+-        ).copy_(logits)
++        # Otherwise copy logits to a new FP32 tensor. It must be contiguous even
++        # for one row: Triton specializes the sampling kernels on the row stride.
++        if not (
++            in_place
++            and logits.dtype == torch.float32
++            and logits.stride() == (logits.shape[1], 1)
++        ):
++            logits = torch.empty_like(
++                logits, dtype=torch.float32, memory_format=torch.contiguous_format
++            ).copy_(logits)
+ 
+         ctx = LogitsContext(
+             expanded_idx_mapping=expanded_idx_mapping,
+@@ -289,6 +299,8 @@ class Sampler:
+         expanded_local_pos: torch.Tensor,
+         seq_lens_upper_bound_np: np.ndarray,
+         return_logprobs: bool = False,
++        *,
++        in_place: bool = False,
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+         processed_logits = self.apply_sampling_params(
+             logits,
+@@ -300,6 +312,7 @@ class Sampler:
+             expanded_local_pos,
+             seq_lens_upper_bound_np,
+             skip_top_k_top_p=True,
++            in_place=in_place and not return_logprobs,
+         )
+         top_k, top_p = self.sampling_states.get_top_k_top_p(
+             expanded_idx_mapping, idx_mapping_np
+diff --git a/vllm/v1/worker/gpu/sample/topk_topp_triton.py b/vllm/v1/worker/gpu/sample/topk_topp_triton.py
+index 5dbc680..848fd86 100644
+--- a/vllm/v1/worker/gpu/sample/topk_topp_triton.py
++++ b/vllm/v1/worker/gpu/sample/topk_topp_triton.py
+@@ -1294,7 +1294,9 @@ def _gather_part(
+         b = _span_bin(x, top, floor, scale, BINS)
+         weight = tl.exp(x - row_max)
+         above += tl.where(valid & (b < lo), weight, 0.0)
+-        between += tl.where(valid & (b > hi) & (b < kb), weight, 0.0)
++        # Without a k cut, _cut_window normalizes against the full row mass.
++        if kb < BINS:
++            between += tl.where(valid & (b > hi) & (b < kb), weight, 0.0)
+         hit = valid & (((b >= lo) & (b <= hi)) | (b == kb))
+         if GATHER_SCAN:  # one atomic per block (ROCm serializes them per address)
+             hits = hit.to(tl.int32)
+@@ -1313,9 +1315,10 @@ def _gather_part(
+         below = valid & (b > hi) & (b != kb) & (x > -float("inf"))
+         tl.store(row_ptr + idx, -float("inf"), mask=below)
+     tl.atomic_add(more_row, tl.sum(above).to(tl.float64), sem="relaxed", scope="gpu")
+-    tl.atomic_add(
+-        more_row + 1, tl.sum(between).to(tl.float64), sem="relaxed", scope="gpu"
+-    )
++    if kb < BINS:
++        tl.atomic_add(
++            more_row + 1, tl.sum(between).to(tl.float64), sem="relaxed", scope="gpu"
++        )
+ 
+ 
+ @triton.jit(noinline=True)
+diff --git a/vllm/v1/worker/gpu/spec_decode/draft_early_exit.py b/vllm/v1/worker/gpu/spec_decode/draft_early_exit.py
+index e3985fc..3f4c514 100644
+--- a/vllm/v1/worker/gpu/spec_decode/draft_early_exit.py
++++ b/vllm/v1/worker/gpu/spec_decode/draft_early_exit.py
+@@ -214,15 +214,6 @@ class DraftEarlyExit:
+             # Assigning a Python scalar via advanced indexing would synchronize.
+             self.num_drafted_per_req.index_fill_(0, idx_mapping, num_speculative_tokens)
+ 
+-    def clamp_num_drafted(
+-        self, num_drafted: torch.Tensor, idx_mapping: torch.Tensor
+-    ) -> torch.Tensor:
+-        """`num_drafted` capped at each request's draft count: slots past an early
+-        drafting stop keep older draft tokens."""
+-        return torch.minimum(
+-            num_drafted, self.num_drafted_per_req[idx_mapping].to(num_drafted.dtype)
+-        )
+-
+     def graded_rejections(
+         self,
+         num_rejected: torch.Tensor,
+diff --git a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+index 7202486..189adf9 100644
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -289,6 +289,7 @@ class RejectionSampler:
+         expanded_idx_mapping: torch.Tensor,
+         expanded_local_pos: torch.Tensor,
+         seq_lens_upper_bound_np: np.ndarray,
++        in_place: bool = False,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         processed_logits = self.sampler.apply_sampling_params(
+             logits,
+@@ -299,6 +300,7 @@ class RejectionSampler:
+             draft_sampled,
+             expanded_local_pos,
+             seq_lens_upper_bound_np,
++            in_place=in_place,
+         )
+         temperature = self.sampler.sampling_states.temperature.gpu
+         restore_logits: Callable[[], None] | None = None
+@@ -396,7 +398,9 @@ class RejectionSampler:
+             lo = int(cu_num_logits_np[start])
+             hi = int(cu_num_logits_np[end])
+             chunk_cu_num_logits_np = cu_num_logits_np[start : end + 1] - lo
+-            chunk_cu_num_logits = input_batch.cu_num_logits[start : end + 1] - lo
++            chunk_cu_num_logits = input_batch.cu_num_logits[start : end + 1]
++            if lo:
++                chunk_cu_num_logits = chunk_cu_num_logits - lo
+             # draft_logits uses persistent request-state indices, not batch rows.
+             processed_logits, sampled, num_sampled = self._verify(
+                 logits[lo:hi],
+@@ -409,6 +413,9 @@ class RejectionSampler:
+                 input_batch.expanded_idx_mapping[lo:hi],
+                 input_batch.expanded_local_pos[lo:hi],
+                 input_batch.seq_lens_cpu_upper_bound.numpy()[start:end],
++                # Logprobs read the logits again. The draft logits live in
++                # a separate cache, and grammar masking has already run.
++                in_place=logprobs_dims is None,
+             )
+             chunk_logprobs = self._get_logprobs_tensors(
+                 sampled,
+diff --git a/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py b/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
+index 70d2f55..310678f 100644
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py
+@@ -499,9 +499,23 @@ def _compute_local_residual_mass_kernel(
+     temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+     if temp == 0.0:
+         return
+-    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+ 
+     block_idx = tl.program_id(1)
++    log_p_prev = tl.load(cumulative_log_p_ptr + logit_idx - 1).to(tl.float32)
++    block_target_max = tl.load(
++        target_local_max_ptr + logit_idx * target_local_max_stride + block_idx
++    ).to(tl.float32)
++    if (log_p_prev == float("-inf")) | (block_target_max == float("-inf")):
++        # p == 0 or all target logits in this block are -inf, so residual mass is 0.
++        tl.store(
++            local_residual_mass_ptr
++            + logit_idx * local_residual_mass_stride
++            + block_idx,
++            0.0,
++        )
++        return
++
++    draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
+     block_offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+     mask = block_offsets < vocab_size
+     target_log_probs, draft_log_probs, _, _ = _compute_global_logprobs_and_logsumexp(
+@@ -532,7 +546,7 @@ def _compute_local_residual_mass_kernel(
+     )
+ 
+     # Compute the residual mass: max(p_i * M_b(x|x_{<i}) - M_s(x|x_{<i}), 0)
+-    p = tl.exp(tl.load(cumulative_log_p_ptr + logit_idx - 1).to(tl.float32))
++    p = tl.exp(log_p_prev)
+     m_b = tl.exp(target_log_probs)
+     m_s = tl.where(
+         draft_log_probs == draft_log_probs,
+diff --git a/vllm/v1/worker/gpu/spec_decode/utils.py b/vllm/v1/worker/gpu/spec_decode/utils.py
+index 2ad1941..5dbaceb 100644
+--- a/vllm/v1/worker/gpu/spec_decode/utils.py
++++ b/vllm/v1/worker/gpu/spec_decode/utils.py
+@@ -8,6 +8,7 @@ import numpy as np
+ import torch
+ 
+ from vllm.config import VllmConfig
++from vllm.triton_utils import tl, triton
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.outputs import DraftTokenIds
+ from vllm.v1.worker.gpu.async_utils import async_copy_to_np, new_d2h_stream, stream
+@@ -173,3 +174,65 @@ def get_parallel_drafting_token_id(hf_config) -> int:
+         " `mask_token_id`, `dspark_noise_token_id`, `pard_token`, or"
+         " `ptd_token_id` for parallel drafting."
+     )
++
++
++def get_num_drafted_and_verified(
++    draft_tokens: torch.Tensor,
++    idx_mapping: torch.Tensor,
++    cu_num_logits: torch.Tensor,
++    num_bonus_tokens: int,
++    max_drafted: torch.Tensor | None = None,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Drafted and verified draft tokens per request (int64). `draft_tokens`
++    is a contiguous [slots, steps] tensor; -1 marks a slot without a draft.
++    `max_drafted` (per slot) caps the drafted count: slots past an early
++    drafting stop keep older draft tokens."""
++    num_reqs = idx_mapping.shape[0]
++    num_drafted = torch.empty(num_reqs, dtype=torch.int64, device=draft_tokens.device)
++    num_verified = torch.empty_like(num_drafted)
++    if num_reqs == 0:
++        return num_drafted, num_verified
++    _drafted_verified_kernel[(num_reqs,)](
++        num_drafted,
++        num_verified,
++        draft_tokens,
++        draft_tokens.stride(0),
++        draft_tokens.shape[0],
++        draft_tokens.shape[1],
++        idx_mapping,
++        cu_num_logits,
++        num_bonus_tokens,
++        max_drafted if max_drafted is not None else draft_tokens,
++        HAS_MAX_DRAFTED=max_drafted is not None,
++        BLOCK=triton.next_power_of_2(draft_tokens.shape[1]),
++        num_warps=1,
++    )
++    return num_drafted, num_verified
++
++
++@triton.jit
++def _drafted_verified_kernel(
++    num_drafted_ptr,
++    num_verified_ptr,
++    draft_ptr,
++    draft_stride,
++    num_slots,
++    num_steps,
++    idx_mapping_ptr,
++    cu_ptr,
++    num_bonus,
++    max_drafted_ptr,
++    HAS_MAX_DRAFTED: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    q = tl.program_id(0)
++    slot = tl.load(idx_mapping_ptr + q).to(tl.int64)
++    slot = tl.where(slot < 0, slot + num_slots, slot)  # as tensor indexing
++    k = tl.arange(0, BLOCK)
++    d = tl.load(draft_ptr + slot * draft_stride + k, mask=k < num_steps, other=-1)
++    drafted = tl.sum((d != -1).to(tl.int64), axis=0)
++    if HAS_MAX_DRAFTED:
++        drafted = tl.minimum(drafted, tl.load(max_drafted_ptr + slot).to(tl.int64))
++    in_fwd = (tl.load(cu_ptr + q + 1) - tl.load(cu_ptr + q) - num_bonus).to(tl.int64)
++    tl.store(num_drafted_ptr + q, drafted)
++    tl.store(num_verified_ptr + q, tl.minimum(in_fwd, drafted))
