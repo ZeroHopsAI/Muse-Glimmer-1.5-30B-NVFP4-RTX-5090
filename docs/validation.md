@@ -199,8 +199,8 @@ compare against the installed Muse tokenizer. Without it they are skipped.
 
 ## Check the DFlash-2 batch taper
 
-On v6, compare `DFLASH_TOKENS_PER_BATCH_SIZE=` with
-`DFLASH_TOKENS_PER_BATCH_SIZE=auto` (alias `taper`). Keep `DFLASH_TOKENS=15`
+On v7, compare `DFLASH_TOKENS_PER_BATCH_SIZE=` with
+`DFLASH_TOKENS_PER_BATCH_SIZE=auto` (default, alias `taper`). Keep `DFLASH_TOKENS=15`
 on both launches. Run paired decode cases at client concurrency 1, 4, and 8.
 Use `MAX_NUM_SEQS=4` for the one- and four-stream cases and `MAX_NUM_SEQS=8`
 for eight streams. Compare `wall_tps` and per-stream `decode_tps`, and repeat
@@ -220,10 +220,11 @@ with `15` and leave the batch taper empty. Keep 15 for short single-stream decod
 
 ## Check the GPU suffix cascade
 
-Run under a GPU queue grant with the candidate image tag in `IMAGE`.
+Run the cascade tests in the built image with GPU access:
 
 ```bash
-docker run --rm --gpus all --network none \
+source ./config.sh
+docker run --rm --gpus "device=${GPU:-0}" --network none \
   -v "$PWD:/repo:ro" -w /repo --entrypoint python3 "$IMAGE" \
   -B -m pytest -p no:cacheprovider -v tests/test_suffix_cascade.py \
   tests/test_dflash2_two_stage_head.py tests/test_spec_sampler_xqa_warmup.py
@@ -237,7 +238,7 @@ gate above and include repetitive edits and non-repetitive decode.
 
 ## Check host KV offload
 
-Use the Issue #26 candidate image with `IMAGE=muse-glimmer-1.5-30b-nvfp4-rtx5090:issue-26`.
+Use the built image from `config.sh` (`source ./config.sh`).
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -245,7 +246,7 @@ Use the Issue #26 candidate image with `IMAGE=muse-glimmer-1.5-30b-nvfp4-rtx5090
 | `KV_OFFLOAD_DYNAMIC` | `1` | Allocate anonymous pinned slabs on demand. Set `0` for vLLM's eager shared-memory allocation. |
 | `KV_OFFLOAD_RAM_RESERVE_GB` | `12` | Linux `MemAvailable` reserve in GiB. Elastic offload evicts idle slabs below this reserve. |
 
-Run `tests/test_kv_offload.py` in the candidate image to check compatibility,
+Run `tests/test_kv_offload.py` in `$IMAGE` to check compatibility,
 slab growth, pressure eviction, and the 128-token prompt-logprob chunk limit.
 The CUDA round-trip test requires GPU access and
 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
@@ -321,10 +322,10 @@ docker run --rm --gpus "device=${GPU:-0}" --network none \
 
 ## Test SM120 CuTe NVFP4 decode
 
-Build the candidate image and set `IMAGE=muse-glimmer-1.5-30b-nvfp4-rtx5090:issue-13`.
-Run the kernel checks on the reserved SM120 GPU.
+Run the kernel checks in the built image (`source ./config.sh`) with GPU access:
 
 ```bash
+source ./config.sh
 docker run --rm --gpus "device=${GPU:-0}" --network none \
   -v "$PWD:/repo:ro" -w /repo --entrypoint python3 "$IMAGE" \
   -B -m pytest -p no:cacheprovider -v tests/test_sm120_cute_nvfp4_decode.py \

@@ -14,6 +14,6 @@ GLP_FILENAME="muse-glimmer-15-ref-last-L4-51-a09-v3.gguf"
 GLP_SHA256="b9a5a0cbb30ff7381d68d202e514e70eed440e66d76d19bb22e889a983dbdb26"
 # vllm/vllm-openai:nightly-5a75d5f1ae90e6fdc92997f247f6a850f01e6d12 (2026-12-28)
 BASE_IMAGE="vllm/vllm-openai@sha256:c99338b3803c0e18f6f7d46994a286a14585694f00c35e424049df3219ae1964"
-RECIPE_VERSION="6"
-IMAGE="${IMAGE:-muse-glimmer-1.5-30b-nvfp4-rtx5090:v6}"
+RECIPE_VERSION="7"
+IMAGE="${IMAGE:-muse-glimmer-1.5-30b-nvfp4-rtx5090:v7}"
 CACHE_VOLUME="${CACHE_VOLUME:-muse-glimmer-1.5-30b-nvfp4-cache}"

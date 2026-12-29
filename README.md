@@ -11,23 +11,26 @@ BF16 sliding-window attention (SWA) and drafter KV, and DFlash-2 speculative dec
 The recipe runs the published ModelOpt NVFP4/W4A16/MXFP8 checkpoints without
 requantization and supports reasoning, tools, structured outputs, and image vision.
 
-**v6 is the default.** Exact-scale fused DFlash-2 context K/V and bit-faithful
-SM120 target fusions cut decode step latency by **4.5% at C=1** and **3.8% at C=4**
-versus v5, with zero capability regressions in the audit.
-See the [v6 release](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases/tag/v6), [upgrade steps](#upgrading), and [all releases](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases).
+**v7 is the default.** It rebases onto the Dec 28 vLLM nightly, expands the GPU
+KV pool by **9.7%** to **2,066,850 tokens** (`1.97×` at 1M), and enables the
+SM120 CuTe NVFP4 decode kernel (**−12.9%** step time at 943K) and DFlash-2 batch
+taper (**−7.3%** step time at 4 streams) by default alongside a two-stage
+DFlash-2 head, drafter body fusions, streaming tool calls, and shorter follow-up
+prefix reuse.
+See the [v7 release](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases/tag/v7), [upgrade steps](#upgrading), and [all releases](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases).
 
 ## Overview
 
-| | Default (`v6`) |
+| | Default (`v7`) |
 | --- | --- |
-| Engine | vLLM `0.36.0rc1.dev564+gfc6955592`, CUDA 13.2, FlashInfer `0.7.7` |
+| Engine | vLLM `0.36.0rc1.dev929+g5a75d5f1a` (Dec 28 nightly), CUDA 13.2, FlashInfer `0.7.7`, Humming `0.1.22` |
 | Checkpoint | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (17.43 GB) + `-assistant` DFlash-2 drafter (1.87 GB) |
-| Context & KV cache | **1,048,576** max context, **1,885,269** GPU KV tokens, NVFP4 global + BF16 SWA/drafter (`BLNHC`, 64-token prefix blocks) |
-| Single-stream decode | **184 tok/s** prose, **377 tok/s** code, **438 tok/s** reasoning (built `:v6`, `C=1`, greedy, 512 tokens, **13.03–13.12 ms/step**) |
-| Cold prefill | **343 ms** at 4K and **2.96 s** at 32K (paired A/B). **11.41 s** at 105K and **37.83 s** at 262K (built `:v6` recall). |
-| Concurrency | 4 scheduler slots, **916 tok/s** aggregate wall, **244 tok/s** per stream (built `:v6`, `C=4`, greedy, **15.85 ms/step**) |
-| Startup & VRAM | **56 s** warm startup with compiled graphs cached (32.9 s worker startup, paired A/B). Requires 30,000 MiB free VRAM. |
-| Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), tools, `json_schema`, prefix caching, image vision, optional GLP steering (`GLP_STEERING=1`) |
+| Context & KV cache | **1,048,576** max context, **2,066,850** GPU KV tokens (`1.97×` at 1M; **2,464,513** with `TEXT_ONLY=1`), NVFP4 global + BF16 SWA/drafter (`BLNHC`, 64-token prefix blocks) |
+| Single-stream decode | **14.66 ms/step** median across 15 natural-stop tasks (`T=1.0`, `top_p=0.95`, `top_k=64`, `high`); **28.85 ms/step** (**−12.9%** vs v6) at **943K** context with default `sm120_cute` |
+| Cold prefill | **11.35 s** (`9.25k tok/s`, **+2.2%**) at 105K, **38.47 s** (`6.82k tok/s`, **+1.6%**) at 262K, and **292.2 s** (`3.23k tok/s`, **+0.5%**) at 943K (single matched runs) |
+| Concurrency | 4 scheduler slots, **14.79 ms/step** (**−7.3%** vs v6), **197 tok/s** per stream (**+4.9%**), **682 tok/s** aggregate wall (`C=4`, `T=1.0`, `high`, default batch taper) |
+| Startup & VRAM | **57 s** warm startup with compiled graphs cached (`3 s` graph capture, `0.35 GiB`). Requires 30,000 MiB free VRAM. |
+| Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), streaming tools + XGrammar, `json_schema`, prefix caching (including shorter follow-ups), image vision, inline GLP steering (`GLP_STEERING=1`), plus opt-in `DFLASH_TREE=1`, `KV_OFFLOAD_GIB`, and `SUFFIX_CASCADE` |
 
 ## Requirements
 
@@ -60,10 +63,10 @@ to check the local snapshots.
 
 ### Upgrading
 
-Run `./install.sh` to verify and reuse existing weights and build `:v6`, then restart the server.
-To roll back, run `./stop.sh`, check out tag `v5` with `git switch --detach v5`, and run
-`./start.sh` with the `:v5` image. The launcher checks the image label against
-`RECIPE_VERSION` in `config.sh`, which is `5` at that tag.
+Run `./install.sh` to verify and reuse existing weights and build `:v7`, then restart the server.
+To roll back, run `./stop.sh`, check out tag `v6` with `git switch --detach v6`, and run
+`./start.sh` with the `:v6` image. The launcher checks the image label against
+`RECIPE_VERSION` in `config.sh`, which is `6` at that tag.
 
 ## API notes
 
@@ -87,8 +90,9 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 | `MAX_NUM_SEQS` | `4` | Concurrent scheduler slots |
 | `MAX_NUM_BATCHED_TOKENS` | `4032` | Scheduler token budget per step |
 | `KV_CACHE_DTYPE` | `nvfp4` | Global KV format (`auto` for BF16) |
-| `KV_OFFLOAD_GIB` | `0` | Enable a host KV tier with this GiB limit in the Issue #26 candidate. See [offload settings](docs/validation.md#check-host-kv-offload). |
+| `KV_OFFLOAD_GIB` | `0` | Enable elastic host-RAM KV offloading with this GiB limit. See [offload settings](docs/validation.md#check-host-kv-offload). |
 | `DFLASH_TOKENS` | `15` | Draft length (`0` disables speculative decoding) |
+| `DFLASH_TREE` | `0` | `1` enables lossless DFlash-2 Tree-16 speculation on SM120 XQA + SWA (disables batch taper and `sm120_cute`; constrained requests fall back to unspeculated decode) |
 | `GPU_UTIL` | `0.95` | vLLM GPU memory utilization |
 | `NVFP4_NATIVE_PREFILL` | `2` | Two-pass SM120 global prefill. Use `1` for single-pass or `0` for stock FlashInfer FA2. |
 | `NVFP4_DECODE_BACKEND` | `sm120_cute` | SM120 CuTe global NVFP4 decode backend reading `BLNHC` pages in place. Set `xqa` for FlashInfer XQA. Tree, ragged, and wider decode fall back to XQA automatically. |
@@ -102,7 +106,7 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 | `CHAT_DATE` | unset | Pin a specific calendar date (`YYYY-MM-DD`). If unset, pinning uses the host's local date at launch. |
 | `LIMIT_MM_PER_PROMPT` | `{"video":0}` | Video disabled. Uses vLLM's 999-image default. |
 | `TEXT_ONLY` | `0` | `1` skips the vision tower |
-| `VIT_CUDAGRAPH` | `0` | `1` enables CUDA graphs for image encoding in a build with the vision backport |
+| `VIT_CUDAGRAPH` | `0` | `1` enables CUDA graphs for image encoding (opt-in; uncapped capture costs ~1.35 GiB KV) |
 | `VIT_CUDAGRAPH_MAX_TOKENS` | vLLM default | Caps automatic image graph budgets in output tokens, minimum `64` |
 | `GLP_STEERING` / `GLP_VECTOR` | `0` / unset | Enable steering or use a local GGUF vector |
 | `GLP_ALPHA` / `GLP_LAYERS` | Vector defaults | Override strength or layer IDs and ranges such as `4-51` |
@@ -151,10 +155,10 @@ at different strengths can share a batch. GLP uses an isolated compile cache.
 
 ### Optional GPU suffix cascade
 
-On an image built with the cascade patch, set `SUFFIX_CASCADE=1` for repeated
-edits. It verifies up to `SUFFIX_CASCADE_TOKENS` drafts (default 32, range
-15–64) for batches of one or two requests, and 15 for larger batches.
-DFlash-2 still supplies up to 15 neural drafts.
+Set `SUFFIX_CASCADE=1` for repeated edits. It verifies up to
+`SUFFIX_CASCADE_TOKENS` drafts (default 32, range 15–64) for batches of one or
+two requests, and 15 for larger batches. DFlash-2 still supplies up to 15 neural
+drafts.
 
 Set `SUFFIX_CASCADE=skip` to keep the draft width at 15. When every decoding
 request has a full suffix match, the mode reads one GPU flag and skips the
@@ -165,40 +169,41 @@ neural draft forward. It still writes the draft context KV.
 
 ## Benchmarks
 
-Paired v5/v6 serving A/B on one RTX 5090. Each arm ran three fresh boots with three
-repeats per boot, four scheduler slots, a 4,032-token budget, and cold prompts.
+Matched v6 (`4bc97b9`) vs v7 (`2f4943e`) serving A/B on one 32 GB RTX 5090 at
+launcher defaults (`MAX_NUM_SEQS=4`, 4,032-token budget, NVFP4 + DFlash-2,
+`temperature=1.0`, `top_p=0.95`, `top_k=64`, `reasoning_effort=high`, outputs
+include reasoning).
 
-| Metric | v5 | v6 | Delta |
+| Metric | v6 | v7 | Delta |
 | --- | ---: | ---: | ---: |
-| `C=1` decode step | 13.727 ms | 13.112 ms | -4.48% |
-| `C=1` pooled decode | 273.5 tok/s | 282.4 tok/s | +3.24% |
-| `C=4` decode step | 16.513 ms | 15.881 ms | -3.83% |
-| `C=4` pooled decode | 186.8 tok/s | 191.5 tok/s | +2.52% |
-| 4,096-token cold TTFT | 346.2 ms | 342.8 ms | -0.99% |
-| 32,768-token cold TTFT | 2,982.6 ms | 2,957.4 ms | -0.85% |
+| GPU KV cache (`TEXT_ONLY=0`) | 1,884,815 tok | 2,066,850 tok | +9.66% |
+| `C=1` decode step (15 natural-stop tasks) | 14.77 ms | 14.66 ms | -0.74% |
+| `C=4` decode step (3 × 4 concurrent streams) | 15.95 ms | 14.79 ms | -7.26% |
+| `C=4` per-stream decode | 187.5 tok/s | 196.8 tok/s | +4.94% |
+| 943K deep-context decode step (exact recall, 1 run) | 33.13 ms | 28.85 ms | -12.94% |
+| 105K uncached prefill (1 run) | 9,051 tok/s | 9,250 tok/s | +2.20% |
+| 262K uncached prefill (1 run) | 6,709 tok/s | 6,816 tok/s | +1.61% |
+| 943K uncached prefill (1 run) | 3,211 tok/s | 3,227 tok/s | +0.52% |
 
-The built `:v6` image was verified separately at launcher defaults. Greedy decode ran
-three repeats with 512 generated tokens per stream. Vault recall checked three depths
-with zero failures and at least 99.8% prefix reuse for warm lookups.
+Opt-in modes verified separately on the v7 stack: `DFLASH_TREE=1` (+15–39%
+prose, +21–34% sampled code and `C=4`), `KV_OFFLOAD_GIB` (400× faster reload of
+an evicted 750K prefix in 0.495 s at 24.25 GiB/s with ~0 B idle offload RSS),
+`SUFFIX_CASCADE=skip` (1.44–1.73× on code edits and >40K replay), and
+`GLP_STEERING=1` (−26% `C=1` and −25% `C=4` step time vs v6).
 
-| Built `:v6` check | Result |
-| --- | --- |
-| Greedy prose / code / reasoning (`C=1`) | 183.7 / 377.2 / 437.6 tok/s |
-| Greedy tutorial (`C=4`) | 915.5 tok/s aggregate wall, 244.2 tok/s per stream, 15.85 ms/step |
-| Cold vault recall TTFT at 32K / 105K / 262K | 2.979 s / 11.41 s / 37.83 s |
-
-The v6 capability audit found zero regressions (BFCL 30/30, CRUXEval-O 99/100,
-MATH-500 levels 4–5 87/100). See the [v6 release](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases/tag/v6)
+Every quality-sensitive v7 change passed paired precision audits against v6
+(`0.0` KL on default-on linear decode, `30/30` BFCL, exact vault recall through
+943K). See the [v7 release](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases/tag/v7)
 for full results, [GitHub Releases](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases)
-for v3–v5 history, and [GitHub Issues](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/issues)
+for v3–v6 history, and [GitHub Issues](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/issues)
 for experiments.
 
 ## How it fits in 32 GB
 
-- The `BLNHC` cache holds 1,885,269 GPU KV tokens with NVFP4 on 13 global target layers and BF16 on 39 SWA layers and the drafter.
-- [Native SM120 prefill](image/sm120_nvfp4_prefill.cu) uses two-pass NVFP4 global attention with built-in split-KV.
-- Exact-scale fused DFlash-2 context K/V and [SM120 target fusions](image/muse_sm120_fusions.cu) reduce launch overhead.
-- The host prompt-token cache and current-turn parser fast path reduce repeated tokenization and parsing on long follow-ups.
+- With `expandable_segments:True`, the `BLNHC` cache holds 2,066,850 GPU KV tokens (`2,464,513` with `TEXT_ONLY=1`), using NVFP4 on 13 global target layers and BF16 on 39 SWA layers and the drafter.
+- [Native SM120 prefill](image/sm120_nvfp4_prefill.cu) uses two-pass NVFP4 global attention with built-in split-KV, and [SM120 CuTe decode](image/muse_sm120_cute_nvfp4_decode/) reads the same `BLNHC` pages in place with a dynamic 64-bit TMA page stride.
+- A zero-copy two-stage DFlash-2 head (`+160 MiB` 1-bit sign index), fused drafter body ops, exact-scale DFlash-2 context K/V, and [SM120 target fusions](image/muse_sm120_fusions.cu) (including inline rank-1 GLP steering) reduce decode overhead.
+- Optional elastic host-RAM KV offload (`KV_OFFLOAD_GIB`), host prompt-token caching, and bounded streaming parser caches extend multi-session capacity and reduce host CPU overhead.
 
 ## Validation
 
