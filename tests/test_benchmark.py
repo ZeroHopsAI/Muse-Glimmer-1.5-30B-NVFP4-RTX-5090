@@ -4,6 +4,7 @@ import sys
 import threading
 import unittest
 from concurrent.futures import Future
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -214,7 +215,7 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(chat.call_count, 2)
             self.assertEqual(edit.call_args.args[1:], ("edit-105000", 105000, 4020))
 
-    def recall_fixture(self, fault=None):
+    def recall_fixture(self, fault=None, documents=1):
         requests, vocab = [], {}
         size = 2048
 
@@ -233,6 +234,33 @@ class BenchmarkTests(unittest.TestCase):
                 }).encode())
 
             self.assertTrue(request.full_url.endswith("/v1/chat/completions"))
+            if body.get("stream"):
+                i = len(requests) - 3
+                kind = ("prose", "code")[i % 2]
+                self.assertEqual((body["temperature"], body["seed"], body["max_tokens"]),
+                                 (1, 4020 + 20 * documents * (i // 2), 2))
+                self.assertTrue(prompt.endswith("\n\n" + bench.PROMPTS[kind]))
+                self.assertEqual(len(ids), size)
+                shared = max(bench.common_prefix_length(previous[1], ids) for previous in requests)
+                requests.append((prompt, ids, body["cache_salt"]))
+                cached = {"decode miss": 0, "decode overclaim": shared + 1}.get(fault, shared)
+                request_info = {"id": f"decode-{i}", "model": body["model"]}
+                if fault == "decode duplicate ID":
+                    request_info["id"] = "chatcmpl-A"
+                prompt_ids = ids[:-1] + [4] if fault == "decode wrong IDs" else ids
+                metrics = {"time_to_first_token_ms": 1, "queue_time_ms": 0, "generation_time_ms": 200,
+                           "speculative_decoding": {"num_spec_steps": 1, "num_verified_draft_tokens": 1,
+                                                    "num_accepted_draft_tokens": 1}}
+                if fault == "decode missing spec" or (i == 1 and fault == "second decode missing spec"):
+                    del metrics["speculative_decoding"]
+                frames = (
+                    {"prompt_token_ids": prompt_ids, "choices": [{"delta": {}, "token_ids": [8]}]},
+                    {"choices": [{"delta": {}, "token_ids": [9], "finish_reason": "length"}]},
+                    {"choices": [], "usage": {"completion_tokens": 2, "prompt_tokens": size,
+                                              "prompt_tokens_details": {"cached_tokens": cached}}, "metrics": metrics},
+                )
+                return io.BytesIO(b"".join(b"data: " + json.dumps({**request_info, **frame}).encode() + b"\n"
+                                           for frame in frames) + b"data: [DONE]\n")
             self.assertEqual({k: v for k, v in body.items() if k not in ("model", "messages", "cache_salt")}, {
                 "temperature": 0, "max_tokens": 640, "seed": 4020,
                 "return_token_ids": True, "reasoning_effort": "low",
@@ -313,6 +341,89 @@ class BenchmarkTests(unittest.TestCase):
                     self.assertEqual(salt, requests[0][2])
                 salts.append(requests[0][2])
         self.assertNotEqual(*salts)
+
+    def test_recall_decode_reuses_document_salt_and_records_median_rates(self):
+        requests, fixture = self.recall_fixture()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            argv = ["benchmark", "--output", str(path), "--max-tokens", "2", "--repeats", "1",
+                    "--stream-decode", "--recall-decode-repeats", "2", "--cases", "recall-2048"]
+            with (fixture, patch.object(sys, "argv", argv), patch.object(sys, "stdout", new_callable=io.StringIO),
+                  patch.object(bench.time, "perf_counter", side_effect=count(0, .1))):
+                self.assertEqual(bench.main(), 0)
+            report = json.loads(path.read_text())
+        trial, = report["trials"]
+        self.assertAlmostEqual(trial["cold_prefill_tps"], 2048000 / trial["cold_ttft_ms"])
+        self.assertEqual([row["name"] for row in trial["requests"]],
+                         ["cold", "warm-1", "warm-2", "prose", "code", "prose", "code"])
+        self.assertEqual(len({salt for _, _, salt in requests}), 1)
+        for i, row in enumerate(trial["requests"][3:], 3):
+            ids = requests[i][1]
+            shared = max(bench.common_prefix_length(previous[1], ids) for previous in requests[:i])
+            self.assertEqual((row["cached"], row["shared_prompt_id_count"]), (shared, shared))
+            self.assertEqual(row["prompt_ids_sha256"], bench.token_digest(ids))
+        self.assertEqual([row["cached"] for row in trial["requests"][-2:]], [2048, 2048])
+        for kind in ("prose", "code"):
+            self.assertEqual(trial[f"warm_{kind}_decode_tps"], 5)
+            self.assertAlmostEqual(trial[f"warm_{kind}_stream_decode_tps"], 5)
+            self.assertEqual(report["summary"]["recall-2048"][f"warm_{kind}_decode_tps"]["median"], 5)
+
+    def test_recall_decode_rejects_bad_cache_usage_prompt_ids_or_metrics(self):
+        args = SimpleNamespace(base_url="http://example.test", model=bench.MODEL, max_tokens=2,
+                               repeats=1, recall_decode_repeats=1, stream_decode=True)
+        for fault, error in (("decode miss", "at least 95%"), ("decode overclaim", "cached_tokens between"),
+                             ("decode wrong IDs", "disagree with /tokenize"), ("decode missing spec", "DFlash-2"),
+                             ("decode duplicate ID", "duplicate recall response identity")):
+            requests, fixture = self.recall_fixture(fault)
+            with self.subTest(fault=fault), fixture, patch.object(bench.time, "perf_counter", side_effect=count(0, .1)):
+                trial = bench.recall_lookup(args, "recall-2048", 2048, 4020)
+                self.assertIn(error, trial["decode_error"])
+                self.assertEqual(len(requests), 4)
+
+    def test_late_decode_error_preserves_recall_results_and_fails_run(self):
+        _, fixture = self.recall_fixture("second decode missing spec")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            argv = ["benchmark", "--output", str(path), "--max-tokens", "2", "--repeats", "1",
+                    "--stream-decode", "--recall-decode-repeats", "1", "--cases", "recall-2048"]
+            with (fixture, patch.object(sys, "argv", argv), patch.object(sys, "stdout", new_callable=io.StringIO),
+                  patch.object(bench.time, "perf_counter", side_effect=count(0, .1))):
+                self.assertEqual(bench.main(), 1)
+            report = json.loads(path.read_text())
+        self.assertEqual(report["failures"], 1)
+        trial, = report["trials"]
+        self.assertIn("DFlash-2", trial["decode_error"])
+        self.assertEqual([r["name"] for r in trial["requests"]], ["cold", "warm-1", "warm-2", "prose"])
+        metrics = report["summary"]["recall-2048"]
+        self.assertEqual(metrics["cold_ttft_ms"]["n"], 1)
+        self.assertNotIn("warm_prose_decode_tps", metrics)
+        self.assertNotIn("decode_error", metrics)
+
+    def test_warm_decode_seeds_skip_other_documents(self):
+        _, fixture = self.recall_fixture(documents=3)
+        args = SimpleNamespace(base_url="http://example.test", model=bench.MODEL, max_tokens=2,
+                               repeats=3, recall_decode_repeats=2, stream_decode=True)
+        with fixture, patch.object(bench.time, "perf_counter", side_effect=count(0, .1)):
+            trial = bench.recall_lookup(args, "recall-2048", 2048, 4020)
+        self.assertEqual([r["seed"] for r in trial["requests"][3:]], [4020, 4020, 4080, 4080])
+
+    def test_recall_decode_cli_rejects_bad_options_before_requests(self):
+        with TemporaryDirectory() as directory:
+            for repeats, case, options in (
+                ("-1", "recall-2048", ["--stream-decode"]),
+                ("1", "recall-2048", []),
+                ("1", "recall-2048", ["--stream-decode", "--max-tokens", "641"]),
+                ("1", "code:1:0", ["--stream-decode"]),
+            ):
+                argv = ["benchmark", "--output", f"{directory}/report.json",
+                        "--recall-decode-repeats", repeats, "--cases", case, *options]
+                with (self.subTest(argv=argv), patch.object(sys, "argv", argv),
+                      patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+                      patch.object(bench, "post") as post, self.assertRaises(SystemExit) as exc):
+                    bench.main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn("--recall-decode-repeats", stderr.getvalue().splitlines()[-1])
+                post.assert_not_called()
 
     def test_recall_rejects_bad_cache_counters_and_outputs(self):
         args = SimpleNamespace(base_url="http://example.test", model=bench.MODEL)

@@ -79,7 +79,8 @@ def check_message(message, *, delta=False):
 def read_stream(response, begin, observe=None, *, deadline=None, model=None):
     """Track client receipt of generated IDs, including IDs hidden by the parser."""
     ids, text = [], []
-    first = last = first_event_tokens = finish = finish_at = usage = metrics = response_id = None
+    first = last = first_event_tokens = finish = finish_at = None
+    usage = metrics = response_id = prompt_ids = None
     for line in response:
         # A stream of SSE comments can keep the socket's idle timeout from firing.
         if deadline is not None and time.perf_counter() >= deadline:
@@ -103,6 +104,10 @@ def read_stream(response, begin, observe=None, *, deadline=None, model=None):
         response_id = event_id
         if model and chunk.get("model") != model:
             raise ValueError("unexpected stream model")
+        if chunk.get("prompt_token_ids") is not None:
+            if prompt_ids is not None and prompt_ids != chunk["prompt_token_ids"]:
+                raise ValueError("inconsistent streamed prompt token IDs")
+            prompt_ids = chunk["prompt_token_ids"]
         choices = chunk.get("choices")
         if not isinstance(choices, list) or len(choices) > 1:
             raise ValueError("invalid stream choices")
@@ -143,7 +148,7 @@ def read_stream(response, begin, observe=None, *, deadline=None, model=None):
     if first is None or finish is None or not usage or not isinstance(metrics, dict) or not metrics:
         raise ValueError("missing stream tokens, usage or metrics")
     choice = {"message": {"content": "".join(text)}, "token_ids": ids, "finish_reason": finish}
-    return {
+    result = {
         "id": response_id, "choices": [choice], "usage": usage, "metrics": metrics,
         "client_ttft_ms": 1000 * (first - begin),
         "stream_decode": {
@@ -151,6 +156,9 @@ def read_stream(response, begin, observe=None, *, deadline=None, model=None):
             "first_event_tokens": first_event_tokens,
         },
     }
+    if prompt_ids is not None:
+        result["prompt_token_ids"] = prompt_ids
+    return result
 
 
 def post(args, endpoint, prompt, start=None, observe=None, **options):
@@ -352,7 +360,6 @@ def stream_decode_rate(rows):
 def decode(args, kind, streams, temperature, seed):
     barrier = threading.Barrier(streams, timeout=10)
     stream = args.stream_decode
-    no_spec = getattr(args, "no_spec", False)
 
     def one(i):
         prompt = PROMPTS[kind]
@@ -365,6 +372,11 @@ def decode(args, kind, streams, temperature, seed):
         rows = list(pool.map(one, range(streams)))
     if len(rows) != streams:
         raise ValueError("missing decode requests")
+    return {"case": f"{kind}-c{streams}-t{temperature}", "requests": rows, **decode_metrics(args, rows)}
+
+
+def decode_metrics(args, rows):
+    no_spec = getattr(args, "no_spec", False)
     if any(r["tokens"] != args.max_tokens or type(r["generation_ms"]) not in (int, float)
            or not 0 < r["generation_ms"] < math.inf for r in rows):
         raise ValueError("short generation or invalid decode timing")
@@ -383,16 +395,16 @@ def decode(args, kind, streams, temperature, seed):
         raise ValueError("invalid decode wall time")
     tokens = sum(r["tokens"] for r in rows)
     gen = sum(r["generation_ms"] for r in rows)
+    decoded_tokens = tokens - len(rows)
     result = {
-        "case": f"{kind}-c{streams}-t{temperature}", "wall_tps": tokens / elapsed,
-        "decode_tps": 1000 * (tokens - streams) / gen,
-        "decode_ms_per_token": gen / (tokens - streams), "requests": rows,
+        "wall_tps": tokens / elapsed, "decode_tps": 1000 * decoded_tokens / gen,
+        "decode_ms_per_token": gen / decoded_tokens,
     }
     if not no_spec:
         steps = sum(r["steps"] for r in rows)
         result.update(step_ms=gen / steps, acceptance=1 + sum(r["accepted"] for r in rows) / steps,
                       verified_per_step=sum(r["verified"] for r in rows) / steps)
-    if stream:
+    if args.stream_decode:
         result["stream_decode_tps"] = stream_decode_rate(rows)
     return result
 
@@ -651,12 +663,55 @@ def recall_lookup(args, case, size, seed):
             wall_ms=1000 * (end - begin),
         )
         rows.append(row)
-    return {
+    trial = {
         "case": case, "prompt_tokens": size, "requests": rows,
         "cold_wall_ms": rows[0]["wall_ms"], "cold_ttft_ms": rows[0]["ttft_ms"],
         "warm_50_wall_ms": rows[1]["wall_ms"], "warm_90_wall_ms": rows[2]["wall_ms"],
         "warm_min_cached_tokens": min(row["cached"] for row in rows[1:]),
     }
+    repeats = getattr(args, "recall_decode_repeats", 0)
+    if repeats:
+        document = prompts[0].rsplit("\n\n", 1)[0]
+        trial["cold_prefill_tps"] = 1000 * size / rows[0]["ttft_ms"]
+        try:
+            trial.update(recall_decode(args, document, size, seed, salt, token_ids, rows, repeats))
+        except TRIAL_ERRORS as exc:
+            # Keep completed lookups even if a later generation fails.
+            trial["decode_error"] = str(exc)
+    return trial
+
+
+def recall_decode(args, document, size, seed, salt, token_ids, rows, repeats):
+    prepared = {}
+    prior_ids = list(token_ids)
+    samples = {kind: [] for kind in ("prose", "code")}
+    for kind in samples:
+        prompt = fit_prompt(args, document, "\n\n" + PROMPTS[kind], size)
+        ids = rendered_ids(args, prompt, size)
+        shared = max(common_prefix_length(prior, ids) for prior in prior_ids)
+        if 100 * shared < 95 * size:
+            raise ValueError(f"warm {kind} decode shares fewer than 95% of rendered prompt tokens")
+        prepared[kind] = prompt, ids, shared, token_digest(ids)
+        prior_ids.append(ids)
+    for rep in range(repeats):
+        for kind, (prompt, ids, shared, digest) in prepared.items():
+            bound = size if rep else shared
+            # The outer loop spaces document seeds by 20. Skip that whole range.
+            sample_seed = seed + 20 * rep * args.repeats
+            row = chat(args, prompt, 1, sample_seed, args.max_tokens, stream=True,
+                       cache_salt=salt, max_cached_tokens=bound, prompt_ids=ids)
+            if any(previous["request_id"] == row["request_id"] for previous in rows):
+                raise ValueError("duplicate recall response identity")
+            if 100 * row["cached"] < 95 * size:
+                raise ValueError(f"warm {kind} decode requires at least 95% cached prompt tokens")
+            rates = decode_metrics(args, [row])
+            row.update(rates, name=kind, rep=rep, seed=sample_seed,
+                       shared_prompt_id_count=bound, prompt_ids_sha256=digest)
+            rows.append(row)
+            samples[kind].append(rates)
+    return {f"warm_{kind}_{key}": median(row[key] for row in rates)
+            for kind, rates in samples.items()
+            for key in ("decode_tps", "stream_decode_tps", "wall_tps", "decode_ms_per_token")}
 
 
 def trial(args, case, seed):
@@ -689,7 +744,7 @@ def summary(trials):
             continue
         metrics = groups.setdefault(row["case"], {})
         for key, value in row.items():
-            if key not in ("case", "requests", "seed", "rep"):
+            if key not in ("case", "requests", "seed", "rep", "decode_error"):
                 metrics.setdefault(key, []).append(value)
     return {case: {k: {"median": median(v), "min": min(v), "max": max(v), "n": len(v)}
                    for k, v in metrics.items()} for case, metrics in groups.items()}
@@ -706,6 +761,8 @@ def main():
     parser.add_argument("--stream-decode", action="store_true",
                         help="report aggregate decode tok/s over overlapping client token receipt windows, "
                              "excluding each stream's first token event")
+    parser.add_argument("--recall-decode-repeats", type=int, default=0,
+                        help="stream this many warm prose and code runs after each recall case")
     parser.add_argument("--size", type=int, default=24576,
                         help="long prompt tokens, nominal for mixed and exact for code-first/prefill-first")
     parser.add_argument("--delay", type=float, default=.30, help="seconds before the short probe")
@@ -720,6 +777,11 @@ def main():
         parser.error("output already exists, choose a fresh report path")
     if args.repeats < 1 or args.max_tokens < 2 or args.size < 1024 or not 0 < args.delay < math.inf:
         parser.error("invalid repeats, decode length, mixed size or delay")
+    if args.recall_decode_repeats < 0:
+        parser.error("--recall-decode-repeats must be nonnegative")
+    if args.recall_decode_repeats and (not args.stream_decode or args.max_tokens > RECALL_CAP
+                                     or not any(case.startswith("recall-") for case in args.cases)):
+        parser.error(f"--recall-decode-repeats requires a recall case, --stream-decode and --max-tokens <= {RECALL_CAP}")
     for case in args.cases:
         if case in ("code-first", "prefill-first"):
             if args.max_tokens < 128:
@@ -771,7 +833,7 @@ def main():
             row.update(rep=rep, seed=seed)
             trials.append(row)
             print(json.dumps({k: v for k, v in row.items() if k != "requests"}), flush=True)
-            report["failures"] = sum("error" in r for r in trials)
+            report["failures"] = sum("error" in r or "decode_error" in r for r in trials)
             report["summary"] = summary(trials)
             args.output.write_text(json.dumps(report, default=str, indent=2) + "\n")
     return int(report["failures"] > 0)

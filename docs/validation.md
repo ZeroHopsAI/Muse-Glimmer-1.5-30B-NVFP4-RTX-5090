@@ -83,6 +83,9 @@ python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
   --cases fanout-32768 isolated-32768 --repeats 3 --output "$REPORTS/fanout.json"
 python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
   --cases recall-1047936 --repeats 1 --output "$REPORTS/recall.json"
+python3 scripts/benchmark.py --base-url "$URL" --model "$MODEL" \
+  --cases recall-32768 --repeats 1 --stream-decode --recall-decode-repeats 3 \
+  --max-tokens 512 --output "$REPORTS/recall-decode.json"
 ```
 
 The default sweep makes 45 attempts across nine cases and five repeats after two warmup
@@ -151,6 +154,21 @@ reuse at least 95% of the prompt. Every lookup must match the IDs from
 `/tokenize`, return its exact code and stop naturally. The nonstreaming client
 reports server TTFT and wall time including prompt ID transfer. A recall-only
 run skips the two warmup requests. Use `recall-32768` for a short rehearsal.
+
+Add `--stream-decode --recall-decode-repeats 3` to alternate three pairs
+of prose and code generations after the lookups. Each generation uses
+temperature 1 and low reasoning effort. The benchmark changes the document
+tail to fit the new instructions at exactly `N` tokens. It checks every
+streamed prompt ID and requires at least 95% prefix reuse. Pick an output
+length from 2 to 640 tokens with `--max-tokens`. Use `--no-spec` for plain
+decoding. Keep `--repeats 1` for one cold document per size.
+
+The report includes `cold_prefill_tps` from server time to first token
+and median `warm_prose_decode_tps` and `warm_code_decode_tps` for each
+document. The corresponding `stream_decode_tps` fields measure client
+receipt. A failed generation sets `decode_error`, omits incomplete decode
+medians and returns a failing exit status. Completed lookups and successful
+generation rows remain in the report.
 
 The sustained cases pair a 512-token greedy code reply with an exact-size cold
 retrieval. Both stream. `prefill-first` starts the code request after `--delay`
