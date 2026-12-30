@@ -78,12 +78,14 @@ class SparkClusterTests(unittest.TestCase):
             self.launcher.serve_args(0)
 
     def test_smoke_is_weightless_and_uses_its_own_name_and_port(self):
+        self.launcher.env.update(PREFILL_YIELD="short")
         args = self.launcher.docker_run(2, "smoke", "run-id", self.node, 90)
         self.assertIn("muse-glimmer-tp4-smoke", args)
         self.assertIn("MASTER_PORT=25165", args)
         self.assertIn("RANK=2", args)
         self.assertIn("WORLD_SIZE=4", args)
         self.assertNotIn("--mount", args)
+        self.assertNotIn("--scheduler-cls", args)
         self.assertEqual(args[-4:], ["--entrypoint", "python3", "sha256:image", "/opt/muse/collective.py"])
 
     def test_smoke_requires_correct_rank_results_and_only_ib_channels(self):
@@ -112,12 +114,38 @@ class SparkClusterTests(unittest.TestCase):
                     args = shlex.split(args[-1])
                 self.assertEqual(args.count("--mount"), 2 if tokens else 1)
                 self.assertEqual("--speculative-config" in args, bool(tokens))
+                self.assertNotIn("--scheduler-cls", args)
                 self.assertIn("SPARK_SPLIT_KV=auto" if tokens else "SPARK_SPLIT_KV=0", args)
                 if tokens:
                     spec = json.loads(args[args.index("--speculative-config") + 1])
                     self.assertEqual(spec["num_speculative_tokens"], tokens)
         with self.assertRaisesRegex(ValueError, "DFLASH_TOKENS"):
             cluster.model_settings({"DFLASH_TOKENS": "8"})
+
+    def test_prefill_yield_selects_the_same_scheduler_on_all_ranks(self):
+        self.launcher.env.update(PREFILL_YIELD="short", SPARK_EXTRA_ARGS="--seed 42")
+        for tokens in (0, 7, 15):
+            self.launcher.dflash_tokens = tokens
+            for rank in cluster.RANKS:
+                with self.subTest(tokens=tokens, rank=rank):
+                    args = self.launcher.docker_run(rank, "start", "run-id", self.node, 90)
+                    self.assertEqual(args.count("--scheduler-cls"), 1)
+                    index = args.index("--scheduler-cls")
+                    self.assertEqual(args[index + 1], "vllm.v1.core.sched.muse_scheduler.MuseScheduler")
+                    self.assertEqual(args[-2:], ["--seed", "42"])
+
+    def test_prefill_yield_validates_mode_and_scheduler_conflicts(self):
+        for mode in ("", "off"):
+            self.launcher.env.update(PREFILL_YIELD=mode, SPARK_EXTRA_ARGS="--scheduler-cls custom.Scheduler")
+            self.assertEqual(self.launcher.serve_args(0)[-2:], ["--scheduler-cls", "custom.Scheduler"])
+        self.launcher.env["PREFILL_YIELD"] = "on"
+        with self.assertRaisesRegex(ValueError, "PREFILL_YIELD must be off or short"):
+            self.launcher.serve_args(0)
+        self.launcher.env["PREFILL_YIELD"] = "short"
+        for flag in ("--scheduler-cls", "--scheduler_cls", "--scheduler-cl"):
+            self.launcher.env["SPARK_EXTRA_ARGS"] = f"{flag}=custom.Scheduler"
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "conflicts with PREFILL_YIELD=short"):
+                self.launcher.serve_args(0)
 
     def test_split_kv_only_for_speculation_and_separate_graph_cache(self):
         for tokens, switch, expected in ((7, "0", "0"), (7, "1", "1"), (15, "auto", "auto"), (0, "1", "0")):

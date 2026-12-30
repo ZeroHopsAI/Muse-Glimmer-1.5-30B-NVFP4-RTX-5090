@@ -7,5 +7,6 @@
 !image/patch_muse_api.py
 !image/patch_muse_tool_parser.patch
 !image/sm120_swa_splitkv.py
+!image/muse_scheduler.py
 !spark/patch_global_splitkv.patch
 !spark/collective.py

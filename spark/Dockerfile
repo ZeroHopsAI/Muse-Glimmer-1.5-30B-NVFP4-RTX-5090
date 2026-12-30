@@ -6,7 +6,7 @@ FROM ${BASE_IMAGE}
 COPY image/patch_vllm_startup.patch image/patch_muse_decode_kernels.patch \
      image/patch_dflash_prefix_reuse.patch image/patch_muse_fusions.py \
      image/patch_dflash_prefill_skip.patch image/patch_muse_api.py \
-     image/sm120_swa_splitkv.py spark/patch_global_splitkv.patch \
+     image/sm120_swa_splitkv.py spark/patch_global_splitkv.patch image/muse_scheduler.py \
      image/patch_muse_tool_parser.patch /tmp/muse/
 RUN set -eu; \
     site="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
@@ -15,6 +15,7 @@ RUN set -eu; \
         patch --batch --forward --fuzz=0 -p1 -d "$site" < "patch_${patch_name}.patch"; \
     done; \
     install -m 0644 sm120_swa_splitkv.py "$site/vllm/v1/attention/ops/"; \
+    install -m 0644 muse_scheduler.py "$site/vllm/v1/core/sched/"; \
     python3 -I patch_muse_api.py; \
     patch --batch --forward --fuzz=0 -p1 -d "$site" < patch_muse_tool_parser.patch; \
     python3 -I patch_muse_fusions.py; \

@@ -26,7 +26,11 @@ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.muse_scheduler import MuseScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.request_queue import FCFSRequestQueue
+from vllm.v1.core.sched.request_queue import (
+    FCFSRequestQueue,
+    SchedulingPolicy,
+    TalliedRequestQueue,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     SlidingWindowManager,
@@ -51,6 +55,7 @@ def make_scheduler(
     prefill_budget=PREFILL_BUDGET,
     long_prefill_token_threshold=0,
     sliding_window=None,
+    iteration_details=False,
 ):
     # The allocator reserves one block as a null sentinel.
     pool_blocks = usable_blocks + 1
@@ -79,7 +84,9 @@ def make_scheduler(
             block_size=BLOCK_SIZE, enable_prefix_caching=prefix_caching
         ),
         parallel_config=ParallelConfig(),
-        observability_config=ObservabilityConfig(),
+        observability_config=ObservabilityConfig(
+            enable_logging_iteration_details=iteration_details
+        ),
         profiler_config=ProfilerConfig(),
         aux_output_config=AuxOutputConfig(),
         ec_manager_config=EncoderCacheManagerConfig(),
@@ -113,7 +120,9 @@ def make_scheduler(
         pool_blocks, [], groups, prefix_cache_retention_interval=retention_interval
     )
     grammar = SimpleNamespace(accept_tokens=lambda *args: True)
-    return MuseScheduler(config, cache, grammar, BLOCK_SIZE)
+    return MuseScheduler(
+        config, cache, grammar, BLOCK_SIZE, collect_stats=iteration_details
+    )
 
 
 def add_request(
@@ -345,8 +354,11 @@ def test_skipped_grammar_cannot_admit_an_oversized_waiter(decoding, cancel):
     )
 
 
-def test_short_arrival_during_prefill_with_blocked_head():
-    scheduler = make_scheduler(48)
+@pytest.mark.parametrize("iteration_details", [False, True], ids=["plain", "tallied"])
+def test_short_arrival_during_prefill_with_blocked_head(iteration_details):
+    scheduler = make_scheduler(48, iteration_details=iteration_details)
+    queue_type = TalliedRequestQueue if iteration_details else FCFSRequestQueue
+    assert isinstance(scheduler.waiting, queue_type)
     add_request(scheduler, "active", 640, max_tokens=4)
     assert step(scheduler) == {"active": PREFILL_BUDGET}
     add_request(scheduler, "next", 640, max_tokens=4)
@@ -625,6 +637,7 @@ def scheduler():
     state.waiting = FCFSRequestQueue(
         [Request("queued", [3] * 4, SamplingParams(max_tokens=4), None)]
     )
+    state.policy = SchedulingPolicy.FCFS
     state.max_num_active_reqs = 4
     state.max_num_scheduled_tokens = PREFILL_BUDGET
     state.max_model_len = 4096

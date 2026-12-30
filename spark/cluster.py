@@ -142,7 +142,7 @@ def weight_mount(source, destination):
     return output.getvalue().removesuffix("\n")
 
 
-def extra_arguments(value):
+def extra_arguments(value, *, prefill_yield=False):
     protected = (
         "--config", "--model", "--served-model-name", "--host", "--port", "--headless", "--api-server-count", "--api-key",
         "--nnodes", "--node-rank", "--master-addr", "--master-port", "--distributed-executor-backend",
@@ -152,6 +152,8 @@ def extra_arguments(value):
     args = shlex.split(value)
     for arg in args:
         flag = arg.split("=", 1)[0].replace("_", "-")
+        if prefill_yield and flag.startswith("--") and "--scheduler-cls".startswith(flag):
+            raise ValueError("--scheduler-cls in SPARK_EXTRA_ARGS conflicts with PREFILL_YIELD=short")
         long_option = flag.startswith("--") and any(option.startswith(flag) for option in protected)
         parallel_option = flag.startswith(("--data-parallel-", "-n", "-r", "-pp", "-tp", "-dp", "-dcp", "-pcp"))
         if long_option or parallel_option:
@@ -289,7 +291,14 @@ class Cluster:
                 "rejection_sample_method": "block",
             }
             command += ["--speculative-config", json.dumps(speculative), "--per-request-spec-decode-metrics", "summary"]
-        return command + extra_arguments(self.env.get("SPARK_EXTRA_ARGS", ""))
+        prefill_yield = self.env.get("PREFILL_YIELD") or "off"
+        if prefill_yield == "short":
+            command += ["--scheduler-cls", "vllm.v1.core.sched.muse_scheduler.MuseScheduler"]
+        elif prefill_yield != "off":
+            raise ValueError("PREFILL_YIELD must be off or short")
+        return command + extra_arguments(
+            self.env.get("SPARK_EXTRA_ARGS", ""), prefill_yield=prefill_yield == "short",
+        )
 
     def docker_run(self, rank, mode, run_id, node, timeout):
         smoke = mode == "smoke"

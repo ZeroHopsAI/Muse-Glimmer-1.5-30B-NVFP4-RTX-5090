@@ -1,11 +1,15 @@
-"""Let interactive requests progress during chunked prefill on one GPU."""
+"""Let interactive requests progress during chunked prefill."""
 
 from weakref import ReferenceType, ref
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.sched.request_queue import FCFSRequestQueue, RequestQueue
+from vllm.v1.core.sched.request_queue import (
+    FCFSRequestQueue,
+    RequestQueue,
+    SchedulingPolicy,
+)
 from vllm.v1.engine import EngineCoreOutputs
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
@@ -170,7 +174,7 @@ class MuseScheduler(AsyncScheduler):
         if (
             has_prefill
             and head.num_tokens > self.max_num_scheduled_tokens
-            and isinstance(self.waiting, FCFSRequestQueue)
+            and self.policy == SchedulingPolicy.FCFS
             and (self._bypassed_head is None or self._bypassed_head() is not head)
         ):
             # One short group may pass a long prompt blocked on cache or capacity.
