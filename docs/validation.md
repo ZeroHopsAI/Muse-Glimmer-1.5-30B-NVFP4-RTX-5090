@@ -100,7 +100,15 @@ require the reported length and the exact vault code. Prefill throughput divides
 tokens by server time to first token (TTFT), measured from scheduling with queue time
 reported separately. Decode cases require the full token cap and DFlash-2 metrics.
 `decode_tps` excludes one first token per request and divides by summed server generation
-time. `wall_tps` at `C=4` is aggregate client-wall throughput and includes prefill.
+time. `decode_ms_per_token` divides the same generation time in milliseconds by the
+same token count. `wall_tps` at `C=4` is aggregate client-wall throughput and includes
+prefill.
+
+For a plain decode baseline, disable speculation on the server and add `--no-spec`.
+Decode cases still require the full token cap and timing metrics. They accept absent
+or zero speculation counters and omit `step_ms`, `acceptance`, and `verified_per_step`.
+The report records the mode in `plan.no_spec`. Match cases, seeds, token caps, and
+streaming mode when comparing the two runs.
 
 `--stream-decode` also reports `stream_decode_tps` for decode cases. It counts all
 generated token IDs, including reasoning, after each stream's first token-bearing

@@ -559,11 +559,52 @@ class BenchmarkTests(unittest.TestCase):
             result = bench.decode(args, "code", 2, 1, 5)
         self.assertAlmostEqual(result["wall_tps"], 202 / 3)
         self.assertEqual(result["decode_tps"], 200)
+        self.assertEqual(result["decode_ms_per_token"], 5)
         self.assertEqual(result["acceptance"], 4)
         self.assertEqual(result["step_ms"], 20)
         self.assertEqual(result["verified_per_step"], 15)
         self.assertEqual(result["case"], "code-c2-t1")
         self.assertNotIn("stream_decode_tps", result)
+
+    def test_no_spec_cli_reports_plain_decode_with_full_timing(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "report.json"
+            argv = ["benchmark", "--output", str(path), "--repeats", "1", "--max-tokens", "2",
+                    "--no-spec", "--cases", "code:1:0"]
+            with (patch.object(sys, "argv", argv), patch.object(bench, "post", return_value=response()),
+                  patch.object(sys, "stdout", new_callable=io.StringIO)):
+                self.assertEqual(bench.main(), 0)
+            report = json.loads(path.read_text())
+        self.assertIs(report["plan"]["no_spec"], True)
+        trial, = report["trials"]
+        request, = trial["requests"]
+        self.assertEqual((request["ttft_ms"], request["queue_ms"], request["tokens"]), (400, 8, 2))
+        self.assertTrue(all(request[key] is None for key in ("draft", "accepted", "verified")))
+        self.assertEqual(trial["decode_tps"], 50)
+        self.assertEqual(trial["decode_ms_per_token"], 20)
+        self.assertAlmostEqual(trial["wall_tps"], 2 / .428)
+        self.assertEqual(report["summary"]["code-c1-t0"]["decode_ms_per_token"]["median"], 20)
+        self.assertTrue({"step_ms", "acceptance", "verified_per_step"}.isdisjoint(trial))
+
+    def test_no_spec_requires_full_generation_and_zero_speculation(self):
+        plain = SimpleNamespace(max_tokens=2, stream_decode=False, no_spec=True)
+        strict = SimpleNamespace(max_tokens=2, stream_decode=False, no_spec=False)
+        zeros = dict.fromkeys(("num_spec_steps", "num_draft_tokens", "num_accepted_draft_tokens",
+                               "num_verified_draft_tokens"), 0)
+        reply = response()
+        metrics = reply[0]["metrics"]
+        with patch.object(bench, "post", return_value=reply):
+            with self.assertRaisesRegex(ValueError, "invalid DFlash-2 metrics"):
+                bench.decode(strict, "code", 1, 0, 1)
+            metrics["speculative_decoding"] = zeros
+            bench.decode(plain, "code", 1, 0, 1)
+            short = SimpleNamespace(max_tokens=3, stream_decode=False, no_spec=True)
+            with self.assertRaisesRegex(ValueError, "short generation"):
+                bench.decode(short, "code", 1, 0, 1)
+            for key, value in [(key, 1) for key in zeros] + [("num_spec_steps", False)]:
+                metrics["speculative_decoding"] = dict(zeros, **{key: value})
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "--no-spec requires"):
+                    bench.decode(plain, "code", 1, 0, 1)
 
     def test_decode_stream_rate_uses_full_client_window_and_excludes_all_first_event_ids(self):
         def reply(args, prompt, temp, seed, cap, effort, start, stream):
@@ -604,7 +645,7 @@ class BenchmarkTests(unittest.TestCase):
             ([timed(1, 4, 6)], "event size"),
             ([timed(1, 12)], "invalid streamed decode timing"),
             ([timed(float("nan"), 4)], "invalid streamed decode timing"),
-            ([dict(timed(1, 4), generation_ms=float("inf"))], "DFlash-2 metrics"),
+            ([dict(timed(1, 4), generation_ms=float("inf"))], "invalid decode timing"),
             ([dict(timed(1, 4), accepted=None)], "DFlash-2 metrics"),
             ([dict(timed(1, 4), tokens=4)], "short generation"),
         ]

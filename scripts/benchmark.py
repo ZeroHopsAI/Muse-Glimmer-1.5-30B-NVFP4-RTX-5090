@@ -1,4 +1,4 @@
-"""Measure prefill, prefix reuse, DFlash-2 decode and mixed latency on a live Muse server."""
+"""Measure prefill, prefix reuse, decode and mixed latency on a live Muse server."""
 
 import argparse
 import hashlib
@@ -288,7 +288,11 @@ def chat_row(result, begin, end, cap, expected, *, stream=False, max_cached_toke
             raise ValueError(f"retrieval stopped at a length limit ({count} tokens, cap {cap})")
         if text.strip() != expected:
             raise ValueError(f"expected a complete, exact answer of {expected}")
-    spec = metrics.get("speculative_decoding") or {}
+    spec = metrics.get("speculative_decoding")
+    if spec is None:
+        spec = {}
+    elif not isinstance(spec, dict):
+        raise ValueError("invalid speculative decoding metrics")
     row = {
         "prompt": usage["prompt_tokens"], "cached": cached, "tokens": count, "start": begin, "end": end,
         "ttft_ms": metrics["time_to_first_token_ms"], "queue_ms": metrics["queue_time_ms"],
@@ -348,6 +352,7 @@ def stream_decode_rate(rows):
 def decode(args, kind, streams, temperature, seed):
     barrier = threading.Barrier(streams, timeout=10)
     stream = args.stream_decode
+    no_spec = getattr(args, "no_spec", False)
 
     def one(i):
         prompt = PROMPTS[kind]
@@ -360,23 +365,33 @@ def decode(args, kind, streams, temperature, seed):
         rows = list(pool.map(one, range(streams)))
     if len(rows) != streams:
         raise ValueError("missing decode requests")
-    if any(r["tokens"] != args.max_tokens or type(r["steps"]) is not int or r["steps"] <= 0
-           or type(r["generation_ms"]) not in (int, float) or not 0 < r["generation_ms"] < math.inf
-           or type(r["accepted"]) is not int or type(r["verified"]) is not int
-           or r["verified"] <= 0 or not 0 <= r["accepted"] <= r["verified"] for r in rows):
-        raise ValueError("short generation or invalid DFlash-2 metrics")
+    if any(r["tokens"] != args.max_tokens or type(r["generation_ms"]) not in (int, float)
+           or not 0 < r["generation_ms"] < math.inf for r in rows):
+        raise ValueError("short generation or invalid decode timing")
+    if no_spec:
+        for r in rows:
+            for key in ("steps", "draft", "accepted", "verified"):
+                value = r.get(key)
+                if value is not None and (type(value) is not int or value != 0):
+                    raise ValueError("--no-spec requires absent or zero speculative decoding counters")
+    elif any(type(r["steps"]) is not int or r["steps"] <= 0
+             or type(r["accepted"]) is not int or type(r["verified"]) is not int
+             or r["verified"] <= 0 or not 0 <= r["accepted"] <= r["verified"] for r in rows):
+        raise ValueError("invalid DFlash-2 metrics")
     elapsed = max(r["end"] for r in rows) - min(r["start"] for r in rows)
     if not 0 < elapsed < math.inf:
         raise ValueError("invalid decode wall time")
-    steps = sum(r["steps"] for r in rows)
     tokens = sum(r["tokens"] for r in rows)
     gen = sum(r["generation_ms"] for r in rows)
     result = {
         "case": f"{kind}-c{streams}-t{temperature}", "wall_tps": tokens / elapsed,
-        "decode_tps": 1000 * (tokens - streams) / gen, "step_ms": gen / steps,
-        "acceptance": 1 + sum(r["accepted"] for r in rows) / steps,
-        "verified_per_step": sum(r["verified"] for r in rows) / steps, "requests": rows,
+        "decode_tps": 1000 * (tokens - streams) / gen,
+        "decode_ms_per_token": gen / (tokens - streams), "requests": rows,
     }
+    if not no_spec:
+        steps = sum(r["steps"] for r in rows)
+        result.update(step_ms=gen / steps, acceptance=1 + sum(r["accepted"] for r in rows) / steps,
+                      verified_per_step=sum(r["verified"] for r in rows) / steps)
     if stream:
         result["stream_decode_tps"] = stream_decode_rate(rows)
     return result
@@ -687,6 +702,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--max-tokens", type=int, default=512, help="decode length per stream")
+    parser.add_argument("--no-spec", action="store_true", help="require plain decode in decode cases")
     parser.add_argument("--stream-decode", action="store_true",
                         help="report aggregate decode tok/s over overlapping client token receipt windows, "
                              "excluding each stream's first token event")
