@@ -4,6 +4,9 @@
 
 # Muse Glimmer 1.5 30B NVFP4 on a single RTX 5090
 
+For four DGX Sparks on a switchless RoCE ring, use the [TP4 launcher](spark/README.md).
+The commands and performance figures below apply to the RTX 5090.
+
 Serve [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
 and its [DFlash-2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
 on one 32 GB RTX 5090 with the full **1,048,576-token (1M) context**, NVFP4 global KV,
