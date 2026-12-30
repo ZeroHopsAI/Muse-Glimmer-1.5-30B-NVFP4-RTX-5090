@@ -1,0 +1,37 @@
+--- a/vllm/models/muse_glimmer/common/model.py
++++ b/vllm/models/muse_glimmer/common/model.py
+@@ -103,6 +103,11 @@
+     get_fp8_padded_hidden_size,
+     is_vit_use_data_parallel,
+ )
++from vllm.models.muse_glimmer.common.fused_prefill import (
++    FUSED_PREFILL_SHAPE,
++    SPARK_FUSED_PREFILL,
++    try_spark_fused_prefill,
++)
+ from vllm.models.muse_glimmer.common.kernels import (
+     apply_packed_gate,
+     fused_sandwich_norm,
+@@ -1801,7 +1806,21 @@
+         x = self.self_attn(positions=positions, hidden_states=normalized_input)
+         post = self.post_attention_layernorm
+         pre = self.pre_feedforward_layernorm
+-        if fuse:
++        fused_prefill = None
++        if SPARK_FUSED_PREFILL and fuse and x.shape == FUSED_PREFILL_SHAPE:
++            fused_prefill = try_spark_fused_prefill(
++                x,
++                residual,
++                post.weight,
++                pre.weight,
++                post.variance_epsilon,
++                pre.variance_epsilon,
++                self.mlp.gate_up_proj,
++                self.self_attn.attn.layer_name,
++            )
++        if fused_prefill is not None:
++            x, residual = fused_prefill
++        elif fuse:
+             x, residual = fused_sandwich_norm(
+                 x,
+                 residual,

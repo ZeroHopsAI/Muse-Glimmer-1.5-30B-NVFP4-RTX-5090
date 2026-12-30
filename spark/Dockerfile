@@ -7,7 +7,7 @@ COPY image/patch_vllm_startup.patch image/patch_muse_decode_kernels.patch \
      image/patch_dflash_prefix_reuse.patch image/patch_muse_fusions.py \
      image/patch_dflash_prefill_skip.patch image/patch_muse_api.py \
      image/sm120_swa_splitkv.py spark/patch_global_splitkv.patch image/muse_scheduler.py \
-     image/patch_muse_tool_parser.patch /tmp/muse/
+     image/patch_muse_tool_parser.patch spark/fused_prefill.py spark/patch_fused_prefill.patch /tmp/muse/
 RUN set -eu; \
     site="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
     cd /tmp/muse; \
@@ -19,6 +19,8 @@ RUN set -eu; \
     python3 -I patch_muse_api.py; \
     patch --batch --forward --fuzz=0 -p1 -d "$site" < patch_muse_tool_parser.patch; \
     python3 -I patch_muse_fusions.py; \
+    patch --batch --forward --fuzz=0 -p1 -d "$site" < patch_fused_prefill.patch; \
+    install -m 0644 fused_prefill.py "$site/vllm/models/muse_glimmer/common/"; \
     cd /; rm -r /tmp/muse
 
 COPY --from=site-nccl libnccl.so.2.30.7 /opt/switchless/libnccl.so.2

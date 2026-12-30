@@ -78,7 +78,7 @@ class SparkClusterTests(unittest.TestCase):
             self.launcher.serve_args(0)
 
     def test_smoke_is_weightless_and_uses_its_own_name_and_port(self):
-        self.launcher.env.update(PREFILL_YIELD="short")
+        self.launcher.env.update(PREFILL_YIELD="short", SPARK_FUSED_PREFILL="1")
         args = self.launcher.docker_run(2, "smoke", "run-id", self.node, 90)
         self.assertIn("muse-glimmer-tp4-smoke", args)
         self.assertIn("MASTER_PORT=25165", args)
@@ -86,6 +86,7 @@ class SparkClusterTests(unittest.TestCase):
         self.assertIn("WORLD_SIZE=4", args)
         self.assertNotIn("--mount", args)
         self.assertNotIn("--scheduler-cls", args)
+        self.assertNotIn("SPARK_FUSED_PREFILL=1", args)
         self.assertEqual(args[-4:], ["--entrypoint", "python3", "sha256:image", "/opt/muse/collective.py"])
 
     def test_smoke_requires_correct_rank_results_and_only_ib_channels(self):
@@ -116,6 +117,7 @@ class SparkClusterTests(unittest.TestCase):
                 self.assertEqual("--speculative-config" in args, bool(tokens))
                 self.assertNotIn("--scheduler-cls", args)
                 self.assertIn("SPARK_SPLIT_KV=auto" if tokens else "SPARK_SPLIT_KV=0", args)
+                self.assertIn("SPARK_FUSED_PREFILL=0", args)
                 if tokens:
                     spec = json.loads(args[args.index("--speculative-config") + 1])
                     self.assertEqual(spec["num_speculative_tokens"], tokens)
@@ -159,6 +161,22 @@ class SparkClusterTests(unittest.TestCase):
         self.launcher.env["SPARK_SPLIT_KV"] = "true"
         with self.assertRaisesRegex(ValueError, "SPARK_SPLIT_KV"):
             self.launcher.docker_run(0, "start", "run-id", self.node, 90)
+
+    def test_fused_prefill_uses_a_separate_graph_cache_on_all_ranks(self):
+        self.launcher.dflash_tokens = 7
+        for enabled, suffix in (("0", ""), ("1", "-fused-prefill")):
+            self.launcher.env["SPARK_FUSED_PREFILL"] = enabled
+            for rank in cluster.RANKS:
+                with self.subTest(enabled=enabled, rank=rank):
+                    args = self.launcher.docker_run(rank, "start", "run-id", self.node, 90)
+                    self.assertIn(f"SPARK_FUSED_PREFILL={enabled}", args)
+                    self.assertIn(f"VLLM_CACHE_ROOT=/root/.cache/vllm/image-k7-kvauto{suffix}", args)
+
+    def test_fused_prefill_rejects_malformed_settings(self):
+        for value in ("", "true", "2", " 1", "01"):
+            self.launcher.env["SPARK_FUSED_PREFILL"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "SPARK_FUSED_PREFILL must be 0 or 1"):
+                self.launcher.docker_run(0, "start", "run-id", self.node, 90)
 
     def test_dflash_and_extra_args(self):
         for tokens in (7, 15):

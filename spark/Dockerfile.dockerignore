@@ -9,4 +9,6 @@
 !image/sm120_swa_splitkv.py
 !image/muse_scheduler.py
 !spark/patch_global_splitkv.patch
+!spark/fused_prefill.py
+!spark/patch_fused_prefill.patch
 !spark/collective.py
