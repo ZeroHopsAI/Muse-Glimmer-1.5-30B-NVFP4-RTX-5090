@@ -631,3 +631,404 @@ two-stage head, KV offload, scheduling or SM120 decode. Four more
 assertions depend on the RTX fusions or early tensor release. The bare
 host also lacks the container's PyTorch and vLLM dependencies. The
 original RTX deployment was not tested on live RTX hardware.
+
+## E12–E15 | Where time goes on the switchless ring
+
+These screens started from `13b5628` with seven drafts, Marlin, automatic
+split-KV, BF16 KV, 4,096-token chunks, four slots and the 1M limit. The
+weights and the four-node fabric were unchanged.
+
+- **E12.** A CUDA graph node trace on spark1 captured 90,274 kernel
+  executions across prose, code and prefill. In the short code burst
+  the GPU was busy for 97.3% of elapsed time. The native FP4 MLP kernels
+  accounted for 40.6% of summed kernel time, NCCL BF16 all-reduce 26.6%
+  and Marlin 22.3%. Profiling perturbs timing. The serving comparisons
+  below ran without a profiler.
+- A 4,096-row BF16 reduction moves a 52 MiB tensor per rank. Two
+  four-channel CUDA graph tests gave median times of 3.61 and 3.63 ms.
+  Limiting NCCL to two channels took 6.38 ms. Forcing Simple protocol
+  or changing the buffer size changed some BF16 results. We kept the
+  original transport. A smaller split-KV attention tile also changed
+  BF16 results. Unrolling the merge saved about 9–11 µs per global layer
+  at 4K and 32K, under 0.15 ms across all 13 layers.
+- **E13.** Restricting server containers to the ten higher-frequency CPU
+  cores on each host preserved all nine token streams. It slowed all six
+  paired 256-token decode runs and one of three 4K prefills.
+- **E14.** Across 45 timed samples, changing the CUTLASS gate-up tactic
+  gave 315.10 µs per MLP pair (312.00–341.89), against 316.13 µs
+  (314.05–337.60). CuTe DSL gate-up with the original down projection
+  took 307.71 µs against 316.10 µs and matched 12 synthetic cases.
+  Several replacement down projections changed BF16 values under scale
+  stress. We left the server kernels unchanged.
+- **E14–E15.** A short arithmetic request arriving 300 ms into a 26K
+  prefill waited 5.77–5.79 s for its first token. Setting vLLM's
+  `--long-prefill-token-threshold 512` cut this to 1.68 s in one trial
+  but slowed the long request by about 17% in both code streaming tests.
+  The recipe's Muse scheduler delivered the arithmetic answer's first
+  token in 0.73 s. This prompted the paired measurements in E17.
+
+## E16 | Reusing a document after a correction
+
+In the original image, the default retention interval of zero reused no
+tokens in one 16K and one 32K edit. With
+`--prefix-cache-retention-interval 4096`, the same prompts reused 12,288
+and 28,672 tokens. The primer, corrected reply and cold control matched
+the release token hashes in both pilot pairs.
+
+We then used seeds 4100 through 4180 in increments of 20. Each trial
+changed one digit about 90% through an exact-length prompt. A primer
+and the edit shared a new salt. A separate cold control used identical
+edited token IDs and its own salt. We alternated which corrected
+request went first. All 30 replies stopped naturally with the expected
+code. Each cell below gives the median and range in seconds. First
+token uses server time from scheduling. Full reply uses client wall time.
+
+| Tokens | Cold first token | Reused first token | Cold full reply | Reused full reply |
+| ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 3.68 (3.66–3.68) | 0.92 (0.91–0.93) | 4.33 (4.18–4.57) | 1.65 (1.45–1.84) |
+| 32,768 | 7.55 (7.53–7.61) | 0.99 (0.98–0.99) | 8.29 (7.94–8.46) | 1.75 (1.40–1.92) |
+
+Nine of ten edited outputs matched every cold output token. At 32K,
+seed 4160 used 60 tokens with reuse and 56 cold. Two extra diagnostic
+pairs, one per order, reproduced both hashes. A separate 131,072-token
+trial reused 114,688 tokens, giving 5.29 s to first token and 6.13 s to
+completion, versus 35.77 s and 36.58 s cold. That pair matched exactly.
+All 12 serial cold checks and four standalone prompts matched the
+original image, including reasoning. No preemptions occurred. The extra
+checkpoints can displace other cached documents. We kept this opt-in.
+
+## E17 | Short requests during a long prefill
+
+We installed the same image (`f11546f67437`) on all four hosts under
+`muse-glimmer-spark:interactive-v8`. All ranks passed the collective
+smoke test. The launcher selected the same scheduler on every rank.
+Each reported eight IB data channels and used automatic split-KV. We
+left periodic checkpoints off for both schedulers.
+
+For each workload we ran native scheduling on seeds 4100 and 4120,
+then `PREFILL_YIELD=short` on all five seeds, then native on 4140,
+4160 and 4180. Each group started with two warmups. Every measured
+request had zero cached tokens. We verified actual overlap and used
+client timestamps. The arithmetic question arrived 300 ms into a
+26,431–26,529 token prefill. The two streaming cases used a 24,576-token
+document and a 256-token code stream. The second request arrived 300 ms
+after the document started or just after the first code token. Each
+duration starts at that request's own submission.
+
+| Client time in seconds, median (range) | Native | Short |
+| --- | ---: | ---: |
+| Short first token | 5.81 (5.76–5.89) | 0.74 (0.72–0.75) |
+| Short full reply | 6.12 (6.08–6.21) | 0.94 (0.93–0.96) |
+| Document with short reply | 6.76 (6.60–6.89) | 7.05 (7.02–7.18) |
+| Code first, 128 tokens | 7.34 (7.29–7.50) | 3.31 (3.29–3.32) |
+| Code first, 256 tokens | 8.84 (8.53–9.30) | 6.76 (6.73–6.77) |
+| Document arriving second | 6.47 (6.34–6.74) | 9.36 (9.24–9.38) |
+| Code second, 128 tokens | 7.04 (6.98–7.23) | 3.02 (2.99–3.03) |
+| Code second, 256 tokens | 8.55 (8.46–8.63) | 6.47 (6.46–6.49) |
+| Document arriving first | 6.20 (6.08–6.62) | 9.43 (9.36–9.52) |
+
+When code arrived second, its first token came at 0.72 s instead of
+5.39 s, but the median longest gap between streamed events grew from
+54 ms to 1,003 ms. When code arrived first the gaps were similar at
+986 ms and 999 ms. The scheduler exchanges faster interactive responses
+for longer document completion times, particularly with sustained
+generation. The launcher defaults to native scheduling.
+
+### Quality checks
+
+The 20 standalone references (four prompts at five seeds) matched
+between schedulers. We compared each of the 30 overlapping responses
+per mode with its standalone reference, counting both code arrival
+orders. With `short`, **30/30** matched every generated token. With
+native scheduling, 9/30 did, including none of the ten code streams.
+All arithmetic and document answers were correct. Code samples reached
+the requested 256 tokens. We compared the text without executing it.
+
+Both modes matched all 12 strict serial results and all 32 visible
+answers across one and four clients. Neither passed strict reasoning
+repeatability under concurrency. In a separate single-request check,
+all five 512-token generation digests and the 4K lookup matched between
+schedulers. The 32K lookup gave the same correct answer and the same
+61-token length but a different generated-token hash in both the pilot
+and the installed image.
+
+Four harder 8K lookups had a 1,024-token limit including reasoning.
+We checked identical rendered prompts in each mode. A cutoff failed
+the lookup. The separate-salt column still used four concurrent clients.
+
+| Scheduler | Serial | Shared salt | Separate salts |
+| --- | ---: | ---: | ---: |
+| Native pilot | 2/4 | 3/4 | 2/4 |
+| Short pilot | Untested | 1/4 | 4/4 |
+| Native installed | 2/4 | 3/4 | 4/4 |
+| Short installed | 4/4 | 4/4 | 4/4 |
+
+These are repeated runs of the same four prompts. The counts varied
+between runs. They do not establish an accuracy improvement.
+
+## E18 | Two rounds of neighbor exchange
+
+We tested sending unmodified BF16 contributions to both neighbors,
+relaying half of the opposite host's values in each direction and
+adding locally in the same order as the ring. This doubles the bytes
+sent per rank. All four ranks matched NCCL bitwise on eager and changed
+CUDA graph inputs. After an eight-second warmup we alternated paired
+graphs with 24 operations per replay. Times are medians of the slowest
+rank in each pair, in µs per operation.
+
+| Point-to-point protocol | Pairs | Rows | NCCL ring | Neighbor exchange |
+| --- | ---: | ---: | ---: | ---: |
+| LL | 11 | 8 | 124.8 | 156.5 |
+| LL | 11 | 16 | 115.6 | 198.7 |
+| Simple | 31 | 8 | 94.8 | 99.0 |
+| Simple | 31 | 16 | 139.1 | 211.5 |
+
+One-row results were inconclusive. The alternative won 6/11 and 15/31
+pairs. The two speculative verification shapes both favored the
+existing ring, so the serving path retains NCCL all-reduce.
+
+## E19 | Matched edits with retention off and on
+
+We repeated the E16 trials on the same release image with the default
+interval of zero. The new `--edit-control` option records the cold
+control, alternates request order and checks rendered prompt IDs.
+Each arm used ten documents and 30 requests. These comparisons pair
+the same role across settings, keeping the edit in the primer's session.
+
+| Input tokens | Checkpoint interval | Reused tokens | First token, median (range), s | Full reply, median (range), s |
+| ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 0 | 0 | 3.79 (3.74–3.80) | 4.49 (4.30–4.73) |
+| 16,384 | 4,096 | 12,288 | 0.92 (0.91–0.93) | 1.65 (1.45–1.84) |
+| 32,768 | 0 | 0 | 7.78 (7.76–7.80) | 8.57 (8.21–8.69) |
+| 32,768 | 4,096 | 28,672 | 0.99 (0.98–0.99) | 1.75 (1.40–1.92) |
+
+All 30 rendered prompt hashes and all 30 generated token hashes matched
+across settings. Both arms showed the same discrepancy between the
+edited and fresh-salt answers for seed 4160 at 32K, even when both
+requests reused zero tokens. Switching on the checkpoints preserved
+the results in this test. Simultaneous high-memory workloads remain
+untested with periodic retention.
+
+## E20 | Prefill lookahead
+
+We tested whether the single in-flight prefill in `MuseScheduler` caused
+the 32K reasoning difference in E17. We let the scheduler queue another
+chunk and repeated the five E15 pilot cases at seed 4020. All eight
+output hashes matched the original Muse scheduler, including the 32K
+lookup that differed from native. The short answer took 1.87 s instead
+of 0.93 s. Its document took 7.08 s instead of 7.07 s. Code arriving
+second took 7.46 s instead of 6.46 s. We kept the one-chunk limit.
+
+## E21 | Larger prefill chunks
+
+We doubled the native scheduler budget to 8,192 tokens for one cold
+trial per case. The 32K lookup slowed from 4,341 to 4,119 tok/s. The
+answer was correct but the output hash changed. When a 24K document
+arrived during code generation, the longest pause between code events
+increased from 0.97 s to 2.02 s. We kept 4,096 as the default.
+
+## E22 | Fuse the sandwich norm and NVFP4 input packing
+
+Each 4,096-row chunk previously wrote a 52 MiB BF16 input and read it
+back for the MLP's gate-up projection in each layer. We kept both RMS
+reductions, BF16 rounding and the original CUTLASS GEMM. The new
+[Triton kernel](spark/fused_prefill.py) emits the residual, packed
+activation bytes and swizzled scales directly. Only one full prefill
+in the tested TP4 configuration can use this path. It defaults to off.
+
+The microbenchmark ran 45 shuffled CUDA graph samples with a 192 MiB
+cache eviction. Median time per pair fell from 1,320 µs to 814 µs.
+The residual, E2M1 payload and E4M3 scales matched bitwise on six
+synthetic 4K cases. We then enabled comparisons after server warmup.
+All **416** comparisons passed across four ranks, 52 layers and two
+real chunks per rank. These comparisons ran separately from timing.
+
+For the pilot we started three fresh servers using the E11 image.
+Only the middle server had the new code in its disposable container.
+We used native scheduling, no periodic checkpoints, seven drafts and
+zero cache hits. The first server took seeds 4400, 4420 and 4440.
+The second ran all five seeds. The third ran 4460 and 4480.
+
+| Cold prompt | Original tok/s, median (range) | Fused tok/s, median (range) | Median first token, original → fused |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 4,556 (4,524–4,626) | 4,718 (4,622–4,768) | 899 → 868 ms |
+| 32,768 | 4,338 (4,320–4,356) | 4,461 (4,439–4,500) | 7,553 → 7,345 ms |
+
+All ten pairs ran faster and matched every generated token. All 12
+cold serial API checks matched the E11 image, including reasoning.
+
+### Installed kernel
+
+We installed image `3476c95deda7` as `muse-glimmer-spark:fused-v8`.
+All four hosts passed preflight and the collective test. The 59
+in-image tests passed on spark1, including changed-input GPU graph
+replay. A negative check correctly detected the missing kernel on
+the old image. All four ranks logged the new path with
+`SPARK_FUSED_PREFILL=1`. Production dispatch uses the actual query
+length and CPU offsets to exclude padded and mixed batches.
+
+On the installed image, we ran the same five pairs with fusion on,
+then off after a fresh start. Each arm used the native scheduler
+and no periodic checkpoints. Every generated token matched, and all
+ten lookups per arm returned the expected answer with zero cache hits.
+
+| Input tokens | Off tok/s, median (range) | On tok/s, median (range) | Median first token, off → on | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 4,570 (4,429–4,597) | 4,679 (3,753–4,763) | 896 → 875 ms | 4/5 |
+| 32,768 | 4,366 (4,342–4,376) | 4,444 (4,422–4,472) | 7,505 → 7,373 ms | 5/5 |
+
+The first full 4K chunk after startup took 1,091 ms to first token.
+The benchmark warms up twice on short code requests, which do not
+exercise the new kernel. The other four 4K calls took 860–878 ms.
+We included the first measurement. Each arm matched the 12 serial
+probes, including reasoning. Five separate 512-token generation
+streams at seed 4020 matched E11 and their individual decode rates
+were within 1% of the original rates. The fusion only affects prefill.
+
+We repeated the E11 131,072-token document once. Cold time to first
+token was 34.97 s versus 35.96 s in E11. All nine rendered prompts
+and generated sequences matched the earlier run, including three
+exact lookups and six 512-token follow-ups. All eight follow-ups
+reused 130,944 tokens. We did not repeat the 512K and 1M comparisons.
+
+Both settings reproduced all 32 visible E11 results across one and
+four clients, including Anthropic Messages. Each reproduced 26/32
+reasoning fingerprints against E11. Strict repeatability under
+concurrency failed in both cases. Neither run showed preemptions.
+
+## E23 | Shorter chunks for interactive scheduling
+
+We repeated E17 on the same installed image with `PREFILL_YIELD=short`
+and `MAX_NUM_BATCHED_TOKENS` set to 2,048 and then 1,024. All 30
+requests in each column were cold. The same five seeds were used per
+workload. The last two rows measure the longest gap between streamed
+code events per request.
+
+| Median client time in seconds | Native 4K | Short 4K | Short 2K | Short 1K |
+| --- | ---: | ---: | ---: | ---: |
+| Short first token | 5.81 | 0.74 | 0.27 | 0.28 |
+| Short full reply | 6.12 | 0.94 | 0.47 | 0.50 |
+| Document with short reply | 6.76 | 7.05 | 6.96 | 7.27 |
+| Code first, 256 tokens | 8.84 | 6.76 | 4.77 | 3.97 |
+| Document arriving second | 6.47 | 9.36 | 9.17 | 9.41 |
+| Code second, 256 tokens | 8.55 | 6.47 | 4.50 | 3.88 |
+| Document arriving first | 6.20 | 9.43 | 9.32 | 9.43 |
+| Code first, longest pause | 0.986 | 0.999 | 0.509 | 0.278 |
+| Code second, longest pause | 0.054 | 1.003 | 0.505 | 0.277 |
+
+With 2K chunks the five short answers finished in 0.46–0.49 s and
+the code streams finished in 4.76–4.79 s or 4.50–4.52 s, depending on
+arrival order. All 30 generated sequences matched their 2K standalone
+references. Compared with 4K standalone references, all five arithmetic
+responses, all ten code samples and three of the 15 document responses
+matched every token. All lookups returned the correct code. The strict
+serial gate matched 12/12 including reasoning. These measurements do
+not cover general model quality.
+
+At 1K, all 30 responses matched their 1K standalone references.
+Compared with 4K, all five arithmetic outputs, all ten code streams
+and two of 15 document replies matched all tokens. All 15 document
+replies returned the right code. All 12 serial checks
+matched the release. In the single 32K prefill pilot, short scheduling
+delivered 4,223 tok/s at 4K, 4,228 at 2K and 4,159 at 1K.
+
+### Arrival time sensitivity
+
+We repeated the two document-first cases once at each additional delay
+with seed 4100. Each number is the full response time from submission
+of the second request. All 24 responses matched standalone generation
+at the same chunk size. The 300 ms results above depend on where the
+arrival falls within a prefill chunk.
+
+| Delay | Request | Short 4K | Short 2K | Short 1K |
+| ---: | --- | ---: | ---: | ---: |
+| 100 ms | Arithmetic | 1.16 s | 0.70 s | 0.46 s |
+| 650 ms | Arithmetic | 0.58 s | 0.57 s | 0.38 s |
+| 100 ms | Code | 6.68 s | 4.70 s | 3.83 s |
+| 650 ms | Code | 6.14 s | 4.64 s | 3.71 s |
+
+## E24 | Four simultaneous document edits
+
+We submitted four independent 32,768-token prompts from E19 at once,
+then four corrected prompts at once, then four fresh-salt controls.
+Seeds were 4100, 4120, 4140 and 4160. Each original and correction
+shared a unique session salt. Rendered prompt hashes matched the
+serial run. Each batch had four distinct responses and all four
+client time windows overlapped. A test driver stopped after the first
+batch in the original run. We excluded it and restarted the three
+batches with fresh salts. Both configurations below used the same
+image, native scheduler, 4,096-token chunks and fusion off.
+
+| One batch per setting | Retention off | Every 4,096 tokens |
+| --- | ---: | ---: |
+| Time to finish all four originals | 31.189 s | 31.985 s |
+| Time to finish all four edits | 32.454 s | 5.415 s |
+| Median individual edit time | 32.156 s | 5.019 s |
+| Reused tokens per edit | 0 | 28,672 |
+| Time to finish all four fresh-salt controls | 31.433 s | 31.965 s |
+
+All 24 lookups returned the expected answers. Each setting reproduced
+one of four full edited token sequences against its own fresh-salt
+controls. Between settings, none of the four edited sequences matched
+including reasoning. Original and control batches each matched one of
+four sequences. Neither server reported preemption. This checks four
+documents totaling 131,072 input tokens. It does not measure cache
+capacity or eviction rates near the 1M limit.
+
+### Combined settings
+
+We also tested the 4,096-token checkpoints with `PREFILL_YIELD=short`,
+`SPARK_FUSED_PREFILL=1` and 4,096-token chunks on the same image.
+All four simultaneous edits reused 28,672 tokens each and finished in
+6.05 s. All 12 answers were correct. None of the four corrections
+matched its fresh-salt control including reasoning. No preemptions
+occurred. We did not observe a further speedup on this batch.
+
+For seeds 4100 and 4120, all 12 serial requests across the E19 16K
+and 32K trials retained the original generated tokens. The 32K edits
+took 0.96 s and 0.99 s to first token. The 12 overlapping requests
+from E17 at those seeds all matched their standalone runs. The two
+short replies finished in 0.91 s each. The combined profile passed
+all 12 strict serial checks and returned the expected 32 visible
+outputs across one and four clients. Concurrent reasoning varied.
+
+## E25 | Intermediate draft lengths
+
+We tested five and eleven DFlash drafts with a temporary launcher.
+Both ran the same E11 image, native scheduler, block rejection sampler,
+BF16 KV and automatic split-KV. We changed the draft count and its
+graph cache directory. We confirmed the actual number of drafts
+verified per step from the request counters. The shipping launcher
+still accepts zero, seven and fifteen drafts.
+
+Each cell is the median of five cold 512-token generations at the
+same seeds as E11. We ran two seeds first, then three more per
+setting. The step column covers all 15 sampled generations at each
+setting. Rates exclude the first token. The seven and fifteen rows
+come from E11 and E09 respectively.
+
+| Drafts | Greedy prose | Greedy code | Sampled prose | Sampled code | Sampled reasoning | Step, ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | 76.8 | 109.6 | 70.2 | 103.2 | 120.0 | 32.74 |
+| 7 | 71.0 | 112.7 | 70.7 | 101.3 | 117.7 | 33.91 |
+| 11 | 57.3 | 87.5 | 66.9 | 109.7 | 125.4 | 37.37 |
+| 15 | 69.6 | 116.6 | 62.8 | 115.5 | 142.0 | 38.47 |
+
+Both experimental settings passed the 12 serial checks and matched
+all 32 expected visible responses in the combined API check. Both
+failed strict concurrent repeatability. Relative to seven drafts,
+serial reasoning changed on arithmetic with five drafts and on JSON
+with eleven. Neither setting reproduced any of the 25 complete
+seven-draft generation sequences. Each greedy prompt was repeatable
+within a setting. A higher rate on different output tokens does not
+establish a speedup for identical work.
+
+We checked the greedy prose result on six new prompts covering fiction,
+science, a proposal, history, a field guide and dialogue. Each prompt
+ran once per setting at each temperature with the same seed, no cached
+tokens and 512 generated tokens. Five drafts beat seven on three of
+six prompts at temperature zero and four of six at temperature one.
+The median paired rate changes were +1.0% and +2.9% respectively.
+At temperature one, five drafts lost 14.0% on the proposal and gained
+12.5% on the history essay. All 12 pairs differed in generated tokens.
+We did not score writing quality.

@@ -126,12 +126,22 @@ salt. Both answers must be exact. The benchmark compares rendered token IDs
 with the IDs returned by each completion and bounds the reported hit count
 by their common prefix. A zero-hit edit is a valid cache miss. Compare
 `edited_cached_tokens`, `edited_ttft_ms` and `edited_wall_ms` across servers.
-To reproduce the cache comparison, keep `PREFILL_YIELD=short` on both launches.
+
+Add `--edit-control` to send the same corrected prompt with a fresh salt
+and require zero hits. The edit goes first on the first repeat, then the
+order alternates. The report always lists the primer, edit and cold control
+in that order. Compare `control_ttft_ms` and `control_wall_ms` with the edit.
+The `edit_tokens_match` summary counts exact generated-token matches out
+of successful pairs, including reasoning. Different reasoning can lower
+the count even when both answers are correct. Wrong answers fail the trial.
+
+To reproduce the RTX cache comparison, keep `PREFILL_YIELD=short` on both launches.
 Run the edit command above first with `PREFIX_CACHE_RETENTION_INTERVAL=0`, then
 restart with `PREFIX_CACHE_RETENTION_INTERVAL=8192` and use a new output file.
 Use a multiple of the scheduler block size (64 tokens on the default recipe).
 Each additional checkpoint can retain sliding-window KV blocks. Test multiple
 active documents when deciding how often to save them.
+For TP4 see the [Spark edit measurements and settings](../spark/README.md#editing-a-document).
 
 `fanout-N` submits four concurrent lookups with a fresh shared cache salt.
 `isolated-N` uses the same rendered prompts and a separate salt per client.
