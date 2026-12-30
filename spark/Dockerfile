@@ -1,0 +1,31 @@
+ARG BASE_IMAGE=vllm/vllm-openai@sha256:c99338b3803c0e18f6f7d46994a286a14585694f00c35e424049df3219ae1964
+FROM ${BASE_IMAGE}
+
+# Keep the portable Triton kernels and TP-aware draft KV scales. The 5090
+# attention and draft head assume different per-rank shapes and sm_120a.
+COPY image/patch_vllm_startup.patch image/patch_muse_decode_kernels.patch \
+     image/patch_dflash_prefix_reuse.patch image/patch_muse_fusions.py \
+     image/patch_dflash_prefill_skip.patch image/patch_muse_api.py \
+     image/patch_muse_tool_parser.patch /tmp/muse/
+RUN set -eu; \
+    site="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
+    cd /tmp/muse; \
+    for patch_name in vllm_startup muse_decode_kernels dflash_prefix_reuse dflash_prefill_skip; do \
+        patch --batch --forward --fuzz=0 -p1 -d "$site" < "patch_${patch_name}.patch"; \
+    done; \
+    python3 -I patch_muse_api.py; \
+    patch --batch --forward --fuzz=0 -p1 -d "$site" < patch_muse_tool_parser.patch; \
+    python3 -I patch_muse_fusions.py; \
+    cd /; rm -r /tmp/muse
+
+COPY --from=site-nccl libnccl.so.2.30.7 /opt/switchless/libnccl.so.2
+ARG NCCL_SHA256
+# DeepEP compares the wheel's library with the one loaded by PyTorch.
+RUN set -eu; \
+    echo "$NCCL_SHA256  /opt/switchless/libnccl.so.2" | sha256sum --strict -c -; \
+    wheel="$(python3 -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/nvidia/nccl/lib/libnccl.so.2"; \
+    test -f "$wheel"; \
+    ln -sf /opt/switchless/libnccl.so.2 "$wheel"; \
+    LD_PRELOAD=/opt/switchless/libnccl.so.2 python3 -c 'import torch; assert torch.cuda.nccl.version() == (2, 30, 7)'
+COPY spark/collective.py /opt/muse/collective.py
+ENV HF_HUB_OFFLINE=1 VLLM_NO_USAGE_STATS=1 VLLM_ENGINE_READY_TIMEOUT_S=900

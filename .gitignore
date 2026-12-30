@@ -2,3 +2,4 @@ server-*.log
 server-*.pid
 __pycache__/
 *.pyc
+spark/site.env
