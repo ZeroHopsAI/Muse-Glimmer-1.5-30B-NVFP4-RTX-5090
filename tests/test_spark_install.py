@@ -94,6 +94,7 @@ class SparkInstallTests(unittest.TestCase):
         for env in (
             {"SPARK_HOSTS": "192.0.2.9 " + HOSTS.split(" ", 1)[1]},
             {"SPARK_HOSTS": HOSTS.replace(".4", ".3")},
+            {"SPARK_NCCL_DIR": str(self.root / "missing")},
             {"SPARK_NCCL_SHA256": "0" * 64},
         ):
             with self.subTest(env=env):
