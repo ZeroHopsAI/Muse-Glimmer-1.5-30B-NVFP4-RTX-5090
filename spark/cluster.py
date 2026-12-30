@@ -311,11 +311,17 @@ class Cluster:
             args += ["--volume", f"muse-glimmer-spark-cache:{CACHE}"]
             for source, destination in zip(node["paths"], ("/models/target", "/models/draft")):
                 args += ["--mount", weight_mount(source, destination)]
+            split_kv = self.env.get("SPARK_SPLIT_KV", "1") if self.dflash_tokens else "0"
+            if split_kv not in ("0", "1"):
+                raise ValueError("SPARK_SPLIT_KV must be 0 or 1")
+            variant = f"{node['image'].removeprefix('sha256:')[:12]}-k{self.dflash_tokens}"
+            if split_kv == "1":
+                variant += "-split"
             environment |= {
                 "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1",
                 "VLLM_USE_RUST_FRONTEND": "0", "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES": "0",
                 "TRITON_CACHE_DIR": f"{CACHE}/triton", "CUDA_CACHE_PATH": f"{CACHE}/nv-compute",
-                "VLLM_CACHE_ROOT": f"{CACHE}/vllm/{node['image'].removeprefix('sha256:')[:12]}-k{self.dflash_tokens}",
+                "VLLM_CACHE_ROOT": f"{CACHE}/vllm/{variant}", "SPARK_SPLIT_KV": split_kv,
                 "VLLM_ENGINE_READY_TIMEOUT_S": str(timeout),
             }
             entrypoint, command = "vllm", self.serve_args(rank)

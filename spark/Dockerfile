@@ -1,18 +1,20 @@
 ARG BASE_IMAGE=vllm/vllm-openai@sha256:c99338b3803c0e18f6f7d46994a286a14585694f00c35e424049df3219ae1964
 FROM ${BASE_IMAGE}
 
-# Keep the portable Triton kernels and TP-aware draft KV scales. The 5090
-# attention and draft head assume different per-rank shapes and sm_120a.
+# Reuse the portable kernels and TP-aware draft KV scales. The Spark
+# FlashAttention patch selects global verification at the TP4 head counts.
 COPY image/patch_vllm_startup.patch image/patch_muse_decode_kernels.patch \
      image/patch_dflash_prefix_reuse.patch image/patch_muse_fusions.py \
      image/patch_dflash_prefill_skip.patch image/patch_muse_api.py \
+     image/sm120_swa_splitkv.py spark/patch_global_splitkv.patch \
      image/patch_muse_tool_parser.patch /tmp/muse/
 RUN set -eu; \
     site="$(python3 -c 'import pathlib, vllm; print(pathlib.Path(vllm.__file__).resolve().parent.parent)')"; \
     cd /tmp/muse; \
-    for patch_name in vllm_startup muse_decode_kernels dflash_prefix_reuse dflash_prefill_skip; do \
+    for patch_name in vllm_startup muse_decode_kernels dflash_prefix_reuse dflash_prefill_skip global_splitkv; do \
         patch --batch --forward --fuzz=0 -p1 -d "$site" < "patch_${patch_name}.patch"; \
     done; \
+    install -m 0644 sm120_swa_splitkv.py "$site/vllm/v1/attention/ops/"; \
     python3 -I patch_muse_api.py; \
     patch --batch --forward --fuzz=0 -p1 -d "$site" < patch_muse_tool_parser.patch; \
     python3 -I patch_muse_fusions.py; \

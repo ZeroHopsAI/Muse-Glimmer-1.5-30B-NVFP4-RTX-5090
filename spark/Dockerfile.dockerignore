@@ -6,4 +6,6 @@
 !image/patch_dflash_prefill_skip.patch
 !image/patch_muse_api.py
 !image/patch_muse_tool_parser.patch
+!image/sm120_swa_splitkv.py
+!spark/patch_global_splitkv.patch
 !spark/collective.py

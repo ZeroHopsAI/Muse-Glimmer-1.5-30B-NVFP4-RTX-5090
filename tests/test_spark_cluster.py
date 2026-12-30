@@ -112,11 +112,26 @@ class SparkClusterTests(unittest.TestCase):
                     args = shlex.split(args[-1])
                 self.assertEqual(args.count("--mount"), 2 if tokens else 1)
                 self.assertEqual("--speculative-config" in args, bool(tokens))
+                self.assertIn("SPARK_SPLIT_KV=1" if tokens else "SPARK_SPLIT_KV=0", args)
                 if tokens:
                     spec = json.loads(args[args.index("--speculative-config") + 1])
                     self.assertEqual(spec["num_speculative_tokens"], tokens)
         with self.assertRaisesRegex(ValueError, "DFLASH_TOKENS"):
             cluster.model_settings({"DFLASH_TOKENS": "8"})
+
+    def test_split_kv_only_for_speculation_and_separate_graph_cache(self):
+        for tokens, switch, expected in ((7, "0", "0"), (7, "1", "1"), (15, "1", "1"), (0, "1", "0")):
+            with self.subTest(tokens=tokens, switch=switch):
+                self.launcher.dflash_tokens = tokens
+                self.launcher.env["SPARK_SPLIT_KV"] = switch
+                args = self.launcher.docker_run(1, "start", "run-id", self.node, 90)
+                self.assertIn(f"SPARK_SPLIT_KV={expected}", args)
+                suffix = "-split" if expected == "1" else ""
+                self.assertIn(f"VLLM_CACHE_ROOT=/root/.cache/vllm/image-k{tokens}{suffix}", args)
+        self.launcher.dflash_tokens = 7
+        self.launcher.env["SPARK_SPLIT_KV"] = "true"
+        with self.assertRaisesRegex(ValueError, "SPARK_SPLIT_KV"):
+            self.launcher.docker_run(0, "start", "run-id", self.node, 90)
 
     def test_dflash_and_extra_args(self):
         for tokens in (7, 15):

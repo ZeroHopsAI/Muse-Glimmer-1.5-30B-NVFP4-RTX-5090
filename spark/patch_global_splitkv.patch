@@ -1,0 +1,101 @@
+--- a/vllm/v1/attention/backends/flash_attn.py
++++ b/vllm/v1/attention/backends/flash_attn.py
+@@ -4,6 +4,7 @@
+
+ import copy
+ import functools
++import os
+ from dataclasses import dataclass
+ from typing import Any, ClassVar
+
+@@ -1400,6 +1401,29 @@
+                 vllm_config.scheduler_config.max_num_batched_tokens
+             )
+
++        self._muse_spark_splitkv = None
++        if (
++            os.getenv("SPARK_SPLIT_KV") == "1"
++            and self.vllm_flash_attn_version == 2
++            and attn_type == AttentionType.DECODER
++            and self.sliding_window == (-1, -1)
++            and (num_heads, num_kv_heads, head_size) == (8, 1, 128)
++            and kv_cache_dtype in ("auto", "bfloat16")
++            and alibi_slopes is None
++            and not self.logits_soft_cap
++            and sinks is None
++            and not self.batch_invariant_enabled
++            and self.dcp_world_size == 1
++            and vllm_config is not None
++            and vllm_config.parallel_config.tensor_parallel_size == 4
++            and current_platform.is_cuda()
++            and torch.cuda.get_device_capability() == (12, 1)
++        ):
++            from vllm.v1.attention.ops.sm120_swa_splitkv import (
++                sm120_swa_gqa_splitkv_attention,
++            )
++            self._muse_spark_splitkv = sm120_swa_gqa_splitkv_attention
++
+     def _descale(
+         self, scale: torch.Tensor, scale_float: float, shape: tuple[int, int]
+     ) -> torch.Tensor | None:
+@@ -1679,6 +1703,60 @@
+                     )
+                 return output
+
++            # Pack the eight query heads that share a KV head on this rank.
++            # Only the global causal layers can use this path. SWA, draft
++            # attention and long prefill chunks continue through FA2.
++            splitkv = self._muse_spark_splitkv
++            if (
++                splitkv is not None
++                and 2 <= max_seqlen_q <= 16
++                and attn_metadata.causal is True
++                and mm_prefix_query_ranges is None
++                and attn_metadata.rswa_prefix_lens is None
++                and scheduler_metadata is None
++                and query.ndim == output.ndim == 3
++                and query.shape[1:] == output.shape[1:] == (8, 128)
++                and 0 < num_actual_tokens <= min(query.shape[0], output.shape[0])
++                and key_cache.ndim == 4
++                and key_cache.shape == value_cache.shape
++                and key_cache.shape[1] in (64, 128, 256)
++                and key_cache.shape[2:] == (1, 128)
++                and query.dtype == output.dtype == key_cache.dtype == value_cache.dtype
++                and query.dtype == torch.bfloat16
++                and query.stride(-1) == output.stride(-1) == key_cache.stride(-1) == 1
++                and key_cache.stride() == value_cache.stride()
++                and all(
++                    s % 128 == 0
++                    for tensor in (query, output, key_cache)
++                    for s in tensor.stride()[:-1]
++                )
++                and cu_seqlens_q.ndim == seqused_k.ndim == 1
++                and cu_seqlens_q.is_contiguous()
++                and seqused_k.is_contiguous()
++                and 0 < cu_seqlens_q.numel() - 1 <= seqused_k.numel()
++                and block_table.ndim == 2
++                and block_table.shape[0] >= cu_seqlens_q.numel() - 1
++                and block_table.stride(1) == 1
++                and cu_seqlens_q.dtype == seqused_k.dtype == block_table.dtype == torch.int32
++                and query.is_cuda
++                and query.device == output.device == key_cache.device == value_cache.device
++                and query.device == cu_seqlens_q.device == seqused_k.device == block_table.device
++            ):
++                logger.info_once("Using Muse Spark TP4 global Split-KV attention")
++                splitkv(
++                    q=query[:num_actual_tokens],
++                    k_cache=key_cache,
++                    v_cache=value_cache,
++                    out=output[:num_actual_tokens],
++                    cu_seqlens_q=cu_seqlens_q,
++                    seqused_k=seqused_k,
++                    block_table=block_table,
++                    max_seqlen_q=max_seqlen_q,
++                    softmax_scale=self.scale,
++                    window_left=-1,
++                )
++                return output
++
+             _FA4_DENSE_ATTENTION_KERNEL(
+                 q=query[:num_actual_tokens],
+                 k=key_cache,
