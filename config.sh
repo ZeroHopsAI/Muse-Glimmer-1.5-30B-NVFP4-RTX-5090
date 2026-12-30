@@ -19,6 +19,6 @@ THINKINGLESS_FILENAME="adapters/peft/adapter_model.safetensors"
 THINKINGLESS_SHA256="08b14ba5d07c01ca5f32fd115fa839ef87e1cfed23d4d182d5da02d173149935"
 # vllm/vllm-openai:nightly-5a75d5f1ae90e6fdc92997f247f6a850f01e6d12 (2026-12-28)
 BASE_IMAGE="vllm/vllm-openai@sha256:c99338b3803c0e18f6f7d46994a286a14585694f00c35e424049df3219ae1964"
-RECIPE_VERSION="7"
-IMAGE="${IMAGE:-muse-glimmer-1.5-30b-nvfp4-rtx5090:v7}"
+RECIPE_VERSION="8"
+IMAGE="${IMAGE:-muse-glimmer-1.5-30b-nvfp4-rtx5090:v8}"
 CACHE_VOLUME="${CACHE_VOLUME:-muse-glimmer-1.5-30b-nvfp4-cache}"

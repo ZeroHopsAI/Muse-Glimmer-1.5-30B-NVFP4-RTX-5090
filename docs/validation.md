@@ -199,7 +199,7 @@ compare against the installed Muse tokenizer. Without it they are skipped.
 
 ## Check the DFlash-2 batch taper
 
-On v7, compare `DFLASH_TOKENS_PER_BATCH_SIZE=` with
+On v8, compare `DFLASH_TOKENS_PER_BATCH_SIZE=` with
 `DFLASH_TOKENS_PER_BATCH_SIZE=auto` (default, alias `taper`). Keep `DFLASH_TOKENS=15`
 on both launches. Run paired decode cases at client concurrency 1, 4, and 8.
 Use `MAX_NUM_SEQS=4` for the one- and four-stream cases and `MAX_NUM_SEQS=8`
@@ -340,3 +340,24 @@ unsupported layouts fall back to XQA automatically. The split and merge
 kernels use the GPU sequence lengths on each CUDA graph replay. The test
 replays one graph through the 1M-token limit and compares against eager and
 FP32.
+
+## Test inline Thinkingless compression
+
+Run the Thinkingless loader, effort-gating, and SM120 `muse_rank1_add` CUDA
+kernel tests in the built image with GPU access:
+
+```bash
+source ./config.sh
+docker run --rm --gpus "device=${GPU:-0}" --network none \
+  -v "$PWD:/repo:ro" -w /repo --entrypoint python3 "$IMAGE" \
+  -B -m pytest -p no:cacheprovider -v tests/test_thinkingless.py \
+  tests/test_glp_steering.py tests/test_sm120_fusions.py
+```
+
+This checks fail-closed safetensors validation, bit-exact zero-scale copy,
+strided packed `gate` slicing at layer 51, CUDA graph replay with in-place
+per-token scale updates, opening-system-turn effort detection (including
+prompt-injection resistance), and KV `cache_salt` isolation (`tl:0` vs `tl:1`).
+To test coexistence with GLP steering live, start with
+`GLP_STEERING=1 THINKINGLESS=1 ./start.sh` and send concurrent requests across
+`vllm_xargs.glp_alpha` and `vllm_xargs.thinkingless_scale`.

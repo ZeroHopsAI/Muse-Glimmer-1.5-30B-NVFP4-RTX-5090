@@ -11,26 +11,26 @@ BF16 sliding-window attention (SWA) and drafter KV, and DFlash-2 speculative dec
 The recipe runs the published ModelOpt NVFP4/W4A16/MXFP8 checkpoints without
 requantization and supports reasoning, tools, structured outputs, and image vision.
 
-**v7 is the default.** It rebases onto the Dec 28 vLLM nightly, expands the GPU
-KV pool by **9.7%** to **2,066,850 tokens** (`1.97×` at 1M), and enables the
-SM120 CuTe NVFP4 decode kernel (**−12.9%** step time at 943K) and DFlash-2 batch
-taper (**−7.3%** step time at 4 streams) by default alongside a two-stage
-DFlash-2 head, drafter body fusions, streaming tool calls, and shorter follow-up
-prefix reuse.
-See the [v7 release](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases/tag/v7), [upgrade steps](#upgrading), and [all releases](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases).
+**v8 is the default.** It keeps the verified v7 1M-context NVFP4, SM120 CuTe
+decode, and DFlash-2 batch-taper core unchanged when default-off, and adds
+opt-in inline SM120 Thinkingless reasoning compression (`THINKINGLESS=1`) with
+automatic `high`/`xhigh` effort gating, zero step-time or KV-pool tax
+(`14.75 ms/step`, `2,070,482` KV tokens), and full `GLP_STEERING=1`
+coexistence.
+See the [v8 release](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases/tag/v8), [upgrade steps](#upgrading), and [all releases](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases).
 
 ## Overview
 
-| | Default (`v7`) |
+| | Default (`v8`) |
 | --- | --- |
 | Engine | vLLM `0.36.0rc1.dev929+g5a75d5f1a` (Dec 28 nightly), CUDA 13.2, FlashInfer `0.7.7`, Humming `0.1.22` |
 | Checkpoint | `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (17.43 GB) + `-assistant` DFlash-2 drafter (1.87 GB) |
 | Context & KV cache | **1,048,576** max context, **2,066,850** GPU KV tokens (`1.97×` at 1M; **2,464,513** with `TEXT_ONLY=1`), NVFP4 global + BF16 SWA/drafter (`BLNHC`, 64-token prefix blocks) |
-| Single-stream decode | **14.66 ms/step** median across 15 natural-stop tasks (`T=1.0`, `top_p=0.95`, `top_k=64`, `high`); **28.85 ms/step** (**−12.9%** vs v6) at **943K** context with default `sm120_cute` |
-| Cold prefill | **11.35 s** (`9.25k tok/s`, **+2.2%**) at 105K, **38.47 s** (`6.82k tok/s`, **+1.6%**) at 262K, and **292.2 s** (`3.23k tok/s`, **+0.5%**) at 943K (single matched runs) |
-| Concurrency | 4 scheduler slots, **14.79 ms/step** (**−7.3%** vs v6), **197 tok/s** per stream (**+4.9%**), **682 tok/s** aggregate wall (`C=4`, `T=1.0`, `high`, default batch taper) |
+| Single-stream decode | **14.66 ms/step** median across 15 natural-stop tasks (`T=1.0`, `top_p=0.95`, `top_k=64`, `high`); **28.85 ms/step** at **943K** context with default `sm120_cute` (v7 core, unchanged in v8) |
+| Cold prefill | **11.35 s** (`9.25k tok/s`) at 105K, **38.47 s** (`6.82k tok/s`) at 262K, and **292.2 s** (`3.23k tok/s`) at 943K (v7 core, unchanged in v8) |
+| Concurrency | 4 scheduler slots, **14.79 ms/step**, **197 tok/s** per stream, **682 tok/s** aggregate wall (`C=4`, `T=1.0`, `high`, default batch taper; v7 core) |
 | Startup & VRAM | **57 s** warm startup with compiled graphs cached (`3 s` graph capture, `0.35 GiB`). Requires 30,000 MiB free VRAM. |
-| Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), streaming tools + XGrammar, `json_schema`, prefix caching (including shorter follow-ups), image vision, inline GLP steering (`GLP_STEERING=1`), plus opt-in `DFLASH_TREE=1`, `KV_OFFLOAD_GIB`, and `SUFFIX_CASCADE` |
+| Features | Reasoning (`reasoning_effort`, `thinking.budget_tokens`), streaming tools + XGrammar, `json_schema`, prefix caching (including shorter follow-ups), image vision, inline GLP steering (`GLP_STEERING=1`), inline Thinkingless compression (`THINKINGLESS=1`), plus opt-in `DFLASH_TREE=1`, `KV_OFFLOAD_GIB`, and `SUFFIX_CASCADE` |
 
 ## Requirements
 
@@ -63,10 +63,10 @@ to check the local snapshots.
 
 ### Upgrading
 
-Run `./install.sh` to verify and reuse existing weights and build `:v7`, then restart the server.
-To roll back, run `./stop.sh`, check out tag `v6` with `git switch --detach v6`, and run
-`./start.sh` with the `:v6` image. The launcher checks the image label against
-`RECIPE_VERSION` in `config.sh`, which is `6` at that tag.
+Run `./install.sh` to verify and reuse existing weights and build `:v8`, then restart the server.
+To roll back, run `./stop.sh`, check out tag `v7` with `git switch --detach v7`, and run
+`./start.sh` with the `:v7` image. The launcher checks the image label against
+`RECIPE_VERSION` in `config.sh`, which is `7` at that tag.
 
 ## API notes
 
@@ -110,6 +110,9 @@ Set environment variables before running `./start.sh` or `./serve.sh`.
 | `VIT_CUDAGRAPH_MAX_TOKENS` | vLLM default | Caps automatic image graph budgets in output tokens, minimum `64` |
 | `GLP_STEERING` / `GLP_VECTOR` | `0` / unset | Enable steering or use a local GGUF vector |
 | `GLP_ALPHA` / `GLP_LAYERS` | Vector defaults | Override strength or layer IDs and ranges such as `4-51` |
+| `THINKINGLESS` / `THINKINGLESS_ADAPTER` | `0` / unset | Enable inline SM120 Thinkingless reasoning compression or use a local rank-1 safetensors file |
+| `THINKINGLESS_SCALE` | `1.0` | Default scale when active (`0` leaves compression opt-in per request via `vllm_xargs.thinkingless_scale`) |
+| `THINKINGLESS_EFFORTS` | `high,xhigh` | Effort levels that auto-activate compression (`low`, `medium`, `high`, `xhigh`, or `all`) |
 
 See [serve.sh](serve.sh) for `NVFP4_MLP_BACKEND`, `NVFP4_W4A16_BACKEND`, `SPLIT_SWA`, `NVFP4_SPLIT_KV_MIN_TOKENS`, `MIN_FREE_MIB`, and other overrides.
 
@@ -153,6 +156,26 @@ Set `vllm_xargs.glp_alpha` per request (`steering_scale` also works) while steer
 enabled. Alpha `0.0` is a no-op. The effective alpha salts the KV prefix cache so requests
 at different strengths can share a batch. GLP uses an isolated compile cache.
 
+### Optional inline Thinkingless compression
+
+Start with `THINKINGLESS=1 ./start.sh` to shorten long reasoning chains without
+enabling vLLM's LoRA runtime. The first launch downloads and SHA-256 verifies
+the pinned 234 KiB rank-1 adapter from
+[Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless](https://huggingface.co/Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless)
+under `~/models/Ash-Eriga/` (prefetch with `INSTALL_THINKINGLESS=1 ./install.sh`,
+or pass a local file with `THINKINGLESS_ADAPTER=/path/to/adapter.safetensors`).
+
+A coalesced SM120 kernel (`muse_rank1_add`) applies the 11 rank-1 updates
+inline at the ten global `o_proj` layers (3 to 39) and the packed `gate` slice
+at layer 51, keeping QKVG packing, SM120 norm-quant fusions, and the full 2.07M
+KV pool intact. By default, `THINKINGLESS_EFFORTS=high,xhigh` inspects the
+opening system turn (`Reasoning strength: 8/32/256/512.`) so `low` and `medium`
+requests run bit-identically at scale `0.0` (`tl:0`) while `high` and `xhigh`
+run at `1.0` (`tl:1`) inside the same server and batch without restarting.
+Pass `vllm_xargs.thinkingless_scale` to override per request, or set
+`THINKINGLESS_EFFORTS=all`. Coexists with `GLP_STEERING=1` in an isolated
+compile cache (`vllm-glp-tl`).
+
 ### Optional GPU suffix cascade
 
 Set `SUFFIX_CASCADE=1` for repeated edits. It verifies up to
@@ -169,40 +192,52 @@ neural draft forward. It still writes the draft context KV.
 
 ## Benchmarks
 
-Matched v6 (`4bc97b9`) vs v7 (`2f4943e`) serving A/B on one 32 GB RTX 5090 at
-launcher defaults (`MAX_NUM_SEQS=4`, 4,032-token budget, NVFP4 + DFlash-2,
-`temperature=1.0`, `top_p=0.95`, `top_k=64`, `reasoning_effort=high`, outputs
-include reasoning).
+Core default-off serving (`THINKINGLESS=0`) is unchanged from v7 (measured on
+one 32 GB RTX 5090 at launcher defaults: `MAX_NUM_SEQS=4`, 4,032-token budget,
+NVFP4 + DFlash-2, `temperature=1.0`, `top_p=0.95`, `top_k=64`,
+`reasoning_effort=high`, outputs include reasoning):
 
-| Metric | v6 | v7 | Delta |
+| Metric | Default (`v8` / `v7` core) |
+| --- | ---: |
+| GPU KV cache (`TEXT_ONLY=0`) | 2,066,850 tok (`1.97×` at 1M) |
+| `C=1` decode step (15 natural-stop tasks) | 14.66 ms |
+| `C=4` decode step (3 × 4 concurrent streams) | 14.79 ms (`196.8 tok/s` per stream) |
+| 943K deep-context decode step (exact recall) | 28.85 ms |
+| 105K / 262K / 943K uncached prefill | 9,250 / 6,816 / 3,227 tok/s |
+
+Opt-in `THINKINGLESS=1` compared against Stock Base and `--enable-lora` on one
+RTX 5090 at Meta's recommended settings (`T=1.0`, `top_p=0.95`, `top_k=64`,
+`seed=42`, 428 questions across GPQA-Diamond 198, AIME 2024 30, MATH-500 L4-5
+100, and CRUXEval-O 100):
+
+| Metric | Stock Base | `--enable-lora` | Inline `THINKINGLESS=1` |
 | --- | ---: | ---: | ---: |
-| GPU KV cache (`TEXT_ONLY=0`) | 1,884,815 tok | 2,066,850 tok | +9.66% |
-| `C=1` decode step (15 natural-stop tasks) | 14.77 ms | 14.66 ms | -0.74% |
-| `C=4` decode step (3 × 4 concurrent streams) | 15.95 ms | 14.79 ms | -7.26% |
-| `C=4` per-stream decode | 187.5 tok/s | 196.8 tok/s | +4.94% |
-| 943K deep-context decode step (exact recall, 1 run) | 33.13 ms | 28.85 ms | -12.94% |
-| 105K uncached prefill (1 run) | 9,051 tok/s | 9,250 tok/s | +2.20% |
-| 262K uncached prefill (1 run) | 6,709 tok/s | 6,816 tok/s | +1.61% |
-| 943K uncached prefill (1 run) | 3,211 tok/s | 3,227 tok/s | +0.52% |
+| `C=1` step time (matched `k=15`) | 14.885 ms | 15.670 ms (+5.3%) | **14.752 ms** (−0.9%) |
+| GPU KV cache (`C=4`, 1M vision) | 2,066,850 tok | 1,860,755 tok (−10.0%) | **2,070,482 tok** (`2,075,021` w/ GLP) |
+| BFCL tool-use + JSON (30 checks) | 30/30 (`44.2 s` LoRA Base) | 30/30 (`36.2 s`) | **30/30 (`32.7 s`)** |
+| All 428 questions `high` (`C=24`) | 392/428 (`928.2 s`) | 387/428 (`−30.6%` tok) | **389/428 (`682.7 s`, −26.4%)** |
+| All 428 questions `xhigh` (`C=24`) | 386/428 (`1,241.4 s`) | 388/428 (`925.4 s`, −25.5%) | **390/428 (`812.1 s`, −34.6%)** |
 
-Opt-in modes verified separately on the v7 stack: `DFLASH_TREE=1` (+15–39%
-prose, +21–34% sampled code and `C=4`), `KV_OFFLOAD_GIB` (400× faster reload of
-an evicted 750K prefix in 0.495 s at 24.25 GiB/s with ~0 B idle offload RSS),
-`SUFFIX_CASCADE=skip` (1.44–1.73× on code edits and >40K replay), and
-`GLP_STEERING=1` (−26% `C=1` and −25% `C=4` step time vs v6).
+Inline `C=24` runs used `serve.sh`'s default batch-size taper (`k=7` at `C=24`);
+earlier Stock and `--enable-lora` `C=24` runs used fixed `k=5`. The `C=1` step
+probe matched fixed `k=15` across all three servers.
 
-Every quality-sensitive v7 change passed paired precision audits against v6
-(`0.0` KL on default-on linear decode, `30/30` BFCL, exact vault recall through
-943K). See the [v7 release](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases/tag/v7)
+Other opt-in modes verified on the v7/v8 stack: `DFLASH_TREE=1` (+15% to 39%
+prose, +21% to 34% sampled code and `C=4`), `KV_OFFLOAD_GIB` (400× faster reload
+of an evicted 750K prefix in 0.495 s at 24.25 GiB/s with ~0 B idle offload RSS),
+`SUFFIX_CASCADE=skip` (1.44× to 1.73× on code edits and >40K replay), and
+`GLP_STEERING=1` (coexists with `THINKINGLESS=1` in one concurrent batch).
+
+See the [v8 release](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases/tag/v8)
 for full results, [GitHub Releases](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/releases)
-for v3–v6 history, and [GitHub Issues](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/issues)
+for v3 to v7 history, and [GitHub Issues](https://github.com/ZeroHopsAI/Muse-Glimmer-1.5-30B-NVFP4-RTX-5090/issues)
 for experiments.
 
 ## How it fits in 32 GB
 
 - With `expandable_segments:True`, the `BLNHC` cache holds 2,066,850 GPU KV tokens (`2,464,513` with `TEXT_ONLY=1`), using NVFP4 on 13 global target layers and BF16 on 39 SWA layers and the drafter.
 - [Native SM120 prefill](image/sm120_nvfp4_prefill.cu) uses two-pass NVFP4 global attention with built-in split-KV, and [SM120 CuTe decode](image/muse_sm120_cute_nvfp4_decode/) reads the same `BLNHC` pages in place with a dynamic 64-bit TMA page stride.
-- A zero-copy two-stage DFlash-2 head (`+160 MiB` 1-bit sign index), fused drafter body ops, exact-scale DFlash-2 context K/V, and [SM120 target fusions](image/muse_sm120_fusions.cu) (including inline rank-1 GLP steering) reduce decode overhead.
+- A zero-copy two-stage DFlash-2 head (`+160 MiB` 1-bit sign index), fused drafter body ops, exact-scale DFlash-2 context K/V, and [SM120 target fusions](image/muse_sm120_fusions.cu) (including inline rank-1 GLP steering and Thinkingless compression) reduce decode overhead.
 - Optional elastic host-RAM KV offload (`KV_OFFLOAD_GIB`), host prompt-token caching, and bounded streaming parser caches extend multi-session capacity and reduce host CPU overhead.
 
 ## Validation
