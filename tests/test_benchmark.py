@@ -132,22 +132,36 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual(len(ids), size)
             self.assertTrue(options["return_token_ids"])
             self.assertEqual(options["reasoning_effort"], "low")
+            self.assertEqual((options["temperature"], options["max_tokens"]), (0, 256))
             edited = bool(requests)
+            control = edited and options["cache_salt"] != requests[0][3]
             code = prompt.split("The vault access code is ", 1)[1].split(".", 1)[0]
             requests.append((prompt, ids, code, options["cache_salt"]))
-            cached = hits if edited else int(fault == "primer hit")
+            if control:
+                cached = int(fault == "control hit")
+            else:
+                cached = hits if edited else int(fault == "primer hit")
             if edited and cached in ("shared", "beyond shared"):
                 shared = next(i for i, (a, b) in enumerate(zip(requests[0][1], ids)) if a != b)
                 cached = shared + int(cached == "beyond shared")
+            stale = (edited and fault == "stale") or (control and fault == "control stale")
             result, _, _ = response(
-                content=requests[0][2] if edited and fault == "stale" else code,
+                content=requests[0][2] if stale else code,
                 finish="length" if edited and fault == "length" else "stop",
                 cached=cached,
+                ids=(1, 3) if control and fault == "different tokens" else (1, 2),
             )
+            result["id"] = "edited" if edited else "primer"
+            if control and fault != "duplicate response":
+                result["id"] = "control"
             result["usage"]["prompt_tokens"] = size + int(fault == "prompt count")
             if (edited and fault == "edited missing hits") or (not edited and fault == "primer missing hits"):
                 del result["usage"]["prompt_tokens_details"]["cached_tokens"]
-            result["prompt_token_ids"] = ids[:-1] + [4] if edited and fault == "chat ids" else ids
+            wrong_ids = (edited and fault == "chat ids") or (control and fault == "control ids")
+            result["prompt_token_ids"] = ids[:-1] + [4] if wrong_ids else ids
+            if control:
+                result["metrics"]["time_to_first_token_ms"] = 500
+                return result, 2, 2.75
             return result, 2, 2.5
 
         return requests, patch.object(bench, "post", side_effect=post)
@@ -172,8 +186,55 @@ class BenchmarkTests(unittest.TestCase):
             self.assertEqual((row["primer_cached_tokens"], row["edited_cached_tokens"]),
                              (0, shared if hits == "shared" else 0))
             self.assertEqual((row["edited_ttft_ms"], row["edited_wall_ms"]), (400, 500))
+            self.assertNotIn("control_ttft_ms", row)
             self.assertEqual(bench.summary([row])[case]["shared_prefix_tokens"]["median"], shared)
         self.assertNotEqual(*salts)
+
+    def test_edit_control_alternates_and_reports_token_identity(self):
+        args = SimpleNamespace(edit_control=True)
+        trials = []
+        for rep, fault, match in ((0, None, 1), (1, "different tokens", 0)):
+            requests, fixture = self.edit_fixture(1024, hits="shared", fault=fault)
+            with self.subTest(rep=rep), fixture:
+                row = bench.trial(args, "edit-1024", 21, rep=rep)
+            primer, *corrected = requests
+            edited, control = reversed(corrected) if rep else corrected
+            self.assertEqual(edited[:3], control[:3])
+            self.assertEqual(edited[3], primer[3])
+            self.assertNotEqual(control[3], primer[3])
+            self.assertEqual([request["request_id"] for request in row["requests"]],
+                             ["primer", "edited", "control"])
+            self.assertEqual([request["prompt_ids_sha256"] for request in row["requests"]],
+                             [bench.token_digest(request[1]) for request in (primer, edited, control)])
+            self.assertEqual(row["requests"][2]["cached"], 0)
+            self.assertEqual((row["control_ttft_ms"], row["control_wall_ms"], row["edit_tokens_match"]),
+                             (500, 750, match))
+            trials.append(row)
+        summary = bench.summary(trials)["edit-1024"]
+        self.assertEqual(summary["edit_tokens_match"], {"matches": 1, "n": 2})
+        self.assertEqual(summary["control_ttft_ms"]["median"], 500)
+
+    def test_edit_control_requires_edit_case(self):
+        with TemporaryDirectory() as directory:
+            argv = ["benchmark", "--output", f"{directory}/report.json", "--edit-control", "--cases", "mixed"]
+            with (patch.object(sys, "argv", argv), patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+                  patch.object(bench, "chat") as chat, self.assertRaises(SystemExit) as exc):
+                bench.main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("--edit-control requires an edit-N case", stderr.getvalue())
+            chat.assert_not_called()
+
+    def test_edit_control_rejects_hits_unverified_answers_and_duplicate_responses(self):
+        args = SimpleNamespace(edit_control=True)
+        for fault, message in (
+            ("control hit", "explicit zero"),
+            ("control ids", "disagree with /tokenize"),
+            ("control stale", "complete, exact answer"),
+            ("duplicate response", "three distinct response IDs"),
+        ):
+            _, fixture = self.edit_fixture(1024, fault=fault)
+            with self.subTest(fault=fault), fixture, self.assertRaisesRegex(ValueError, message):
+                bench.trial(args, "edit-1024", 21)
 
     def test_edit_rejects_unverified_tokens_hits_and_answers(self):
         for fault, hits, message, calls in (
@@ -199,7 +260,8 @@ class BenchmarkTests(unittest.TestCase):
         prefixes = ("edit-", "fanout-", "isolated-")
         self.assertFalse(any(case.startswith(prefixes) for case in bench.DEFAULT_CASES))
         with TemporaryDirectory() as directory:
-            argv = ["benchmark", "--output", f"{directory}/report.json", "--repeats", "1", "--cases"]
+            command = ["benchmark", "--output", f"{directory}/report.json"]
+            argv = [*command, "--repeats", "1", "--cases"]
             for case in ("edit-", "edit-3.5", "edit-1023", "edit-²", "edit-" + "9" * 5000,
                          "fanout-1023", "isolated-1023"):
                 with (self.subTest(case=case[:30]), patch.object(sys, "argv", [*argv, case]),
@@ -208,12 +270,17 @@ class BenchmarkTests(unittest.TestCase):
                     bench.main()
                 self.assertEqual(exc.exception.code, 2)
                 chat.assert_not_called()
-            with (patch.object(sys, "argv", [*argv, "edit-105000"]), patch.object(bench, "chat") as chat,
+            argv = [*command, "--repeats", "2", "--edit-control", "--cases", "edit-105000"]
+            with (patch.object(sys, "argv", argv), patch.object(bench, "chat") as chat,
                   patch.object(sys, "stdout", new_callable=io.StringIO),
                   patch.object(bench, "edited_lookup", return_value={"case": "edit-105000"}) as edit):
                 self.assertEqual(bench.main(), 0)
             self.assertEqual(chat.call_count, 2)
-            self.assertEqual(edit.call_args.args[1:], ("edit-105000", 105000, 4020))
+            self.assertEqual(edit.call_count, 2)
+            for rep, call in enumerate(edit.call_args_list):
+                self.assertTrue(call.args[0].edit_control)
+                self.assertEqual(call.args[1:], ("edit-105000", 105000, 4020 + 20 * rep))
+                self.assertEqual(call.kwargs, {"rep": rep})
 
     def recall_fixture(self, fault=None, documents=1):
         requests, vocab = [], {}

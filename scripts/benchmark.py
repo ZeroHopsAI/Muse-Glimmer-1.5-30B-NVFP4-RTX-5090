@@ -492,7 +492,7 @@ def sustained(args, case, seed):
     }
 
 
-def edited_lookup(args, case, size, seed):
+def edited_lookup(args, case, size, seed, *, rep=0):
     parts, code = vault_document(size, seed)
     split = len(parts) * 9 // 10
     prefix = fit_prompt(args, ". ".join(parts[:split]), "", size * 9 // 10)
@@ -511,18 +511,40 @@ def edited_lookup(args, case, size, seed):
 
     salt = uuid.uuid4().hex
     primer = chat(args, original, 0, seed, 256, expected=code, cache_salt=salt, prompt_ids=original_ids)
-    changed = chat(args, edited, 0, seed, 256, expected=new_code, cache_salt=salt,
-                   max_cached_tokens=shared, prompt_ids=edited_ids)
+
+    def corrected(cache_salt, max_cached_tokens):
+        return chat(args, edited, 0, seed, 256, expected=new_code, cache_salt=cache_salt,
+                    max_cached_tokens=max_cached_tokens, prompt_ids=edited_ids)
+
+    use_control = getattr(args, "edit_control", False)
+    control = None
+    if use_control and rep % 2:
+        control = corrected(uuid.uuid4().hex, 0)
+    changed = corrected(salt, shared)
+    if use_control and control is None:
+        control = corrected(uuid.uuid4().hex, 0)
     wall_ms = 1000 * (changed["end"] - changed["start"])
     if not 0 < wall_ms < math.inf:
         raise ValueError("invalid edited request wall time")
-    return {
+    row = {
         "case": case, "shared_prefix_tokens": shared,
         "primer_prompt_tokens": primer["prompt"], "edited_prompt_tokens": changed["prompt"],
         "primer_cached_tokens": primer["cached"], "edited_cached_tokens": changed["cached"],
         "edited_ttft_ms": changed["ttft_ms"], "edited_wall_ms": wall_ms,
         "requests": [primer, changed],
     }
+    if control is not None:
+        control_wall_ms = 1000 * (control["end"] - control["start"])
+        if not 0 < control_wall_ms < math.inf:
+            raise ValueError("invalid edit control request wall time")
+        primer["prompt_ids_sha256"] = token_digest(original_ids)
+        changed["prompt_ids_sha256"] = control["prompt_ids_sha256"] = token_digest(edited_ids)
+        row["requests"].append(control)
+        if len({request["request_id"] for request in row["requests"]}) != 3:
+            raise ValueError("edit trial requires three distinct response IDs")
+        row.update(control_ttft_ms=control["ttft_ms"], control_wall_ms=control_wall_ms,
+                   edit_tokens_match=int(changed["digest"] == control["digest"]))
+    return row
 
 
 def fanout_lookup(args, case, size, seed):
@@ -714,13 +736,13 @@ def recall_decode(args, document, size, seed, salt, token_ids, rows, repeats):
             for key in ("decode_tps", "stream_decode_tps", "wall_tps", "decode_ms_per_token")}
 
 
-def trial(args, case, seed):
+def trial(args, case, seed, *, rep=0):
     if case == "mixed":
         return mixed(args, seed)
     if case in ("code-first", "prefill-first"):
         return sustained(args, case, seed)
     if case.startswith("edit-"):
-        return edited_lookup(args, case, int(case.removeprefix("edit-")), seed)
+        return edited_lookup(args, case, int(case.removeprefix("edit-")), seed, rep=rep)
     if case.startswith(("fanout-", "isolated-")):
         return fanout_lookup(args, case, int(case.split("-", 1)[1]), seed)
     if case.startswith("recall-"):
@@ -746,8 +768,13 @@ def summary(trials):
         for key, value in row.items():
             if key not in ("case", "requests", "seed", "rep", "decode_error"):
                 metrics.setdefault(key, []).append(value)
-    return {case: {k: {"median": median(v), "min": min(v), "max": max(v), "n": len(v)}
-                   for k, v in metrics.items()} for case, metrics in groups.items()}
+
+    def summarize(key, values):
+        if key == "edit_tokens_match":
+            return {"matches": sum(values), "n": len(values)}
+        return {"median": median(values), "min": min(values), "max": max(values), "n": len(values)}
+
+    return {case: {k: summarize(k, v) for k, v in metrics.items()} for case, metrics in groups.items()}
 
 
 def main():
@@ -758,6 +785,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--max-tokens", type=int, default=512, help="decode length per stream")
     parser.add_argument("--no-spec", action="store_true", help="require plain decode in decode cases")
+    parser.add_argument("--edit-control", action="store_true",
+                        help="compare each edit-N lookup to the same corrected prompt with a cold cache")
     parser.add_argument("--stream-decode", action="store_true",
                         help="report aggregate decode tok/s over overlapping client token receipt windows, "
                              "excluding each stream's first token event")
@@ -779,6 +808,8 @@ def main():
         parser.error("invalid repeats, decode length, mixed size or delay")
     if args.recall_decode_repeats < 0:
         parser.error("--recall-decode-repeats must be nonnegative")
+    if args.edit_control and not any(case.startswith("edit-") for case in args.cases):
+        parser.error("--edit-control requires an edit-N case")
     if args.recall_decode_repeats and (not args.stream_decode or args.max_tokens > RECALL_CAP
                                      or not any(case.startswith("recall-") for case in args.cases)):
         parser.error(f"--recall-decode-repeats requires a recall case, --stream-decode and --max-tokens <= {RECALL_CAP}")
@@ -827,7 +858,7 @@ def main():
         seed = args.seed + 20 * rep
         for case in args.cases:
             try:
-                row = trial(args, case, seed)
+                row = trial(args, case, seed, rep=rep)
             except TRIAL_ERRORS as exc:
                 row = {"case": case, "error": str(exc)}
             row.update(rep=rep, seed=seed)
