@@ -8,13 +8,14 @@
  from dataclasses import dataclass
  from typing import Any, ClassVar
 
-@@ -1400,6 +1401,29 @@
+@@ -1400,6 +1401,30 @@
                  vllm_config.scheduler_config.max_num_batched_tokens
              )
 
++        self._muse_spark_splitkv_mode = os.getenv("SPARK_SPLIT_KV", "0")
 +        self._muse_spark_splitkv = None
 +        if (
-+            os.getenv("SPARK_SPLIT_KV") == "1"
++            self._muse_spark_splitkv_mode in ("1", "auto")
 +            and self.vllm_flash_attn_version == 2
 +            and attn_type == AttentionType.DECODER
 +            and self.sliding_window == (-1, -1)
@@ -38,7 +39,7 @@
      def _descale(
          self, scale: torch.Tensor, scale_float: float, shape: tuple[int, int]
      ) -> torch.Tensor | None:
-@@ -1679,6 +1703,60 @@
+@@ -1679,6 +1704,64 @@
                      )
                  return output
 
@@ -48,6 +49,10 @@
 +            splitkv = self._muse_spark_splitkv
 +            if (
 +                splitkv is not None
++                # Auto keeps FA2 for batches, where split reductions
++                # changed some tool responses. Two offsets bound one
++                # sequence, including during CUDA graph replay.
++                and (self._muse_spark_splitkv_mode == "1" or cu_seqlens_q.numel() == 2)
 +                and 2 <= max_seqlen_q <= 16
 +                and attn_metadata.causal is True
 +                and mm_prefix_query_ranges is None

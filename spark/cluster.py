@@ -311,12 +311,10 @@ class Cluster:
             args += ["--volume", f"muse-glimmer-spark-cache:{CACHE}"]
             for source, destination in zip(node["paths"], ("/models/target", "/models/draft")):
                 args += ["--mount", weight_mount(source, destination)]
-            split_kv = self.env.get("SPARK_SPLIT_KV", "1") if self.dflash_tokens else "0"
-            if split_kv not in ("0", "1"):
-                raise ValueError("SPARK_SPLIT_KV must be 0 or 1")
-            variant = f"{node['image'].removeprefix('sha256:')[:12]}-k{self.dflash_tokens}"
-            if split_kv == "1":
-                variant += "-split"
+            split_kv = self.env.get("SPARK_SPLIT_KV", "auto") if self.dflash_tokens else "0"
+            if split_kv not in ("auto", "0", "1"):
+                raise ValueError("SPARK_SPLIT_KV must be auto, 0 or 1")
+            variant = f"{node['image'].removeprefix('sha256:')[:12]}-k{self.dflash_tokens}-kv{split_kv}"
             environment |= {
                 "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "VLLM_NO_USAGE_STATS": "1",
                 "VLLM_USE_RUST_FRONTEND": "0", "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES": "0",
