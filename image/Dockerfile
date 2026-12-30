@@ -19,6 +19,8 @@ COPY muse_sm120_nvfp4_prefill.py /tmp/muse_sm120_nvfp4_prefill.py
 COPY patch_sm120_nvfp4_prefill.py /tmp/patch_sm120_nvfp4_prefill.py
 COPY muse_glp.py /tmp/muse_glp.py
 COPY patch_muse_glp.py /tmp/patch_muse_glp.py
+COPY muse_thinkingless.py /tmp/muse_thinkingless.py
+COPY patch_muse_thinkingless.py /tmp/patch_muse_thinkingless.py
 COPY muse_sm120_fusions.cu /tmp/muse_sm120_fusions.cu
 COPY muse_sm120_fusions.py /tmp/muse_sm120_fusions.py
 COPY patch_sm120_fusions.py /tmp/patch_sm120_fusions.py
@@ -47,6 +49,8 @@ RUN set -eux; \
       /tmp/muse_sm120_fusions.cu -o /usr/local/lib/libmuse_sm120_fusions.so; \
     mv /tmp/muse_sm120_fusions.py "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/"; \
     python3 -I /tmp/patch_sm120_fusions.py; \
+    mv /tmp/muse_thinkingless.py "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/"; \
+    python3 -I /tmp/patch_muse_thinkingless.py; \
     patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_muse_vision.patch; \
     patch --batch --forward --fuzz=0 -p1 -d "${SITE_PACKAGES}" < /tmp/patch_flashinfer_mxfp8_cudnn.patch; \
     mv /tmp/muse_scheduler.py "${SITE_PACKAGES}/vllm/v1/core/sched/"; \
@@ -72,9 +76,11 @@ RUN set -eux; \
       "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/kernels.py" \
       "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/model.py" \
       "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/muse_glp.py" \
+      "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/muse_thinkingless.py" \
       "${SITE_PACKAGES}/vllm/models/muse_glimmer/common/muse_sm120_fusions.py" \
       "${SITE_PACKAGES}/vllm/v1/worker/gpu/model_runner.py" \
       "${SITE_PACKAGES}/vllm/v1/engine/input_processor.py" \
+      "${SITE_PACKAGES}/vllm/v1/request.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/qwen3_dflash.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/qwen3_dflash2.py" \
       "${SITE_PACKAGES}/vllm/model_executor/models/muse_dflash2_head.py" \

@@ -86,6 +86,19 @@ def _load_lib():
         ctypes.c_float,
         ctypes.c_void_p,
     ]
+    _rank1_argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    lib.muse_rank1_add_4096_6656.argtypes = _rank1_argtypes
+    lib.muse_rank1_add_6656_4096.argtypes = _rank1_argtypes
     _LIB = lib
     return lib
 
@@ -408,6 +421,89 @@ def muse_qknorm_nope_fake(
     )
 
 
+def apply_rank1_add(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    token_scale: torch.Tensor,
+) -> torch.Tensor:
+    dot = x.float() @ a
+    coeff = (dot * token_scale).unsqueeze(-1)
+    updated = (out.float() + coeff * b).to(out.dtype)
+    return torch.where(token_scale.unsqueeze(-1) != 0, updated, out).contiguous()
+
+
+def muse_rank1_add_impl(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    token_scale: torch.Tensor,
+) -> torch.Tensor:
+    """Apply out + (token_scale * (x @ a)) * b with SM120 fused kernel when available."""
+    assert out.ndim == 2 and x.ndim == 2
+    assert out.shape[0] == x.shape[0]
+    m, n = out.shape
+    k = x.shape[1]
+    assert a.shape == (k,) and b.shape == (n,) and token_scale.shape == (m,)
+    assert a.dtype == b.dtype == token_scale.dtype == torch.float32
+    assert a.device == b.device == token_scale.device == x.device == out.device
+
+    lib = (
+        _load_lib()
+        if os.environ.get("VLLM_MUSE_SM120_FUSIONS", "1") != "0"
+        else None
+    )
+    kernel = None
+    if (
+        lib is not None
+        and out.is_cuda
+        and out.dtype == torch.bfloat16
+        and x.dtype == torch.bfloat16
+        and out.stride(1) == 1
+        and out.stride(0) % 8 == 0
+        and out.data_ptr() % 16 == 0
+    ):
+        if (k, n) == (4096, 6656):
+            kernel = lib.muse_rank1_add_4096_6656
+        elif (k, n) == (6656, 4096):
+            kernel = lib.muse_rank1_add_6656_4096
+
+    if kernel is not None:
+        if not x.is_contiguous():
+            x = x.contiguous()
+        a = a.contiguous()
+        b = b.contiguous()
+        token_scale = token_scale.contiguous()
+        out_res = torch.empty((m, n), dtype=out.dtype, device=out.device)
+        stream = torch.cuda.current_stream(out.device).cuda_stream
+        kernel(
+            out.data_ptr(),
+            x.data_ptr(),
+            a.data_ptr(),
+            b.data_ptr(),
+            token_scale.data_ptr(),
+            out_res.data_ptr(),
+            m,
+            int(out.stride(0)),
+            stream,
+        )
+        return out_res
+
+    return apply_rank1_add(out, x, a, b, token_scale)
+
+
+def muse_rank1_add_fake(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    token_scale: torch.Tensor,
+) -> torch.Tensor:
+    return out.new_empty((out.shape[0], out.shape[1]))
+
+
 def _register_vllm_ops() -> None:
     try:
         from vllm.utils.torch_utils import LayerNameType, direct_register_custom_op
@@ -443,6 +539,12 @@ def _register_vllm_ops() -> None:
         op_func=muse_qknorm_nope_impl,
         mutates_args=[],
         fake_impl=muse_qknorm_nope_fake,
+    )
+    direct_register_custom_op(
+        op_name="muse_rank1_add",
+        op_func=muse_rank1_add_impl,
+        mutates_args=[],
+        fake_impl=muse_rank1_add_fake,
     )
 
 

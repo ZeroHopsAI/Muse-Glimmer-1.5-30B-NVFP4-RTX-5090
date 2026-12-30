@@ -421,6 +421,124 @@ muse_qknorm_rope_kv_kernel(
     }
 }
 
+// 416-thread (13-warp, 3 CTAs/SM) coalesced rank-1 update:
+//   out_res[t, j] = bf16(fp32(out_in[t, j]) + (token_scale[t] * dot(x[t], a)) * b[j])
+// Supports strided out_in rows (out_row_stride must be a multiple of 8 BF16 elements,
+// matching packed QKVG gate slices) and emits contiguous BF16 out_res.
+// When token_scale[t] == 0, copies out_in[t] bit-identically with no FP32 roundtrip.
+template <int K, int N>
+__global__ void __launch_bounds__(416, 3)
+muse_rank1_add_kernel(
+    const __nv_bfloat16* __restrict__ out_in,
+    const __nv_bfloat16* __restrict__ x_in,
+    const float* __restrict__ a_vec,
+    const float* __restrict__ b_vec,
+    const float* __restrict__ token_scale,
+    __nv_bfloat16* __restrict__ out_res,
+    int num_tokens,
+    int64_t out_row_stride) {
+    static_assert(K % 512 == 0 && N % 512 == 0, "K and N must be multiples of 512");
+    constexpr int K_WARPS = K / 512;
+    constexpr int N_WARPS = N / 512;
+    static_assert(K_WARPS <= 13 && N_WARPS <= 13, "At most 13 warps");
+
+    const int row = blockIdx.x;
+    if (row >= num_tokens) return;
+
+    const int tid = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane_id = tid & 31;
+    const int col0 = warp_id * 512 + lane_id * 8;
+    const int col1 = col0 + 256;
+    const int64_t out_in_base = static_cast<int64_t>(row) * out_row_stride;
+    const int64_t out_res_base = static_cast<int64_t>(row) * N;
+
+    const float scale = token_scale[row];
+    if (scale == 0.0f) {
+        if (warp_id < N_WARPS) {
+            *reinterpret_cast<uint4*>(out_res + out_res_base + col0) =
+                *reinterpret_cast<const uint4*>(out_in + out_in_base + col0);
+            *reinterpret_cast<uint4*>(out_res + out_res_base + col1) =
+                *reinterpret_cast<const uint4*>(out_in + out_in_base + col1);
+        }
+        return;
+    }
+
+    __shared__ float smem_warp[K_WARPS];
+    __shared__ float smem_coeff;
+
+    if (warp_id < K_WARPS) {
+        const int64_t x_base = static_cast<int64_t>(row) * K;
+        Bf16x8 x0, x1;
+        x0.raw = *reinterpret_cast<const uint4*>(x_in + x_base + col0);
+        x1.raw = *reinterpret_cast<const uint4*>(x_in + x_base + col1);
+        float4 a0_lo = *reinterpret_cast<const float4*>(a_vec + col0);
+        float4 a0_hi = *reinterpret_cast<const float4*>(a_vec + col0 + 4);
+        float4 a1_lo = *reinterpret_cast<const float4*>(a_vec + col1);
+        float4 a1_hi = *reinterpret_cast<const float4*>(a_vec + col1 + 4);
+
+        float dot = 0.0f;
+        dot = fmaf(__bfloat162float(x0.v[0]), a0_lo.x, dot);
+        dot = fmaf(__bfloat162float(x0.v[1]), a0_lo.y, dot);
+        dot = fmaf(__bfloat162float(x0.v[2]), a0_lo.z, dot);
+        dot = fmaf(__bfloat162float(x0.v[3]), a0_lo.w, dot);
+        dot = fmaf(__bfloat162float(x0.v[4]), a0_hi.x, dot);
+        dot = fmaf(__bfloat162float(x0.v[5]), a0_hi.y, dot);
+        dot = fmaf(__bfloat162float(x0.v[6]), a0_hi.z, dot);
+        dot = fmaf(__bfloat162float(x0.v[7]), a0_hi.w, dot);
+        dot = fmaf(__bfloat162float(x1.v[0]), a1_lo.x, dot);
+        dot = fmaf(__bfloat162float(x1.v[1]), a1_lo.y, dot);
+        dot = fmaf(__bfloat162float(x1.v[2]), a1_lo.z, dot);
+        dot = fmaf(__bfloat162float(x1.v[3]), a1_lo.w, dot);
+        dot = fmaf(__bfloat162float(x1.v[4]), a1_hi.x, dot);
+        dot = fmaf(__bfloat162float(x1.v[5]), a1_hi.y, dot);
+        dot = fmaf(__bfloat162float(x1.v[6]), a1_hi.z, dot);
+        dot = fmaf(__bfloat162float(x1.v[7]), a1_hi.w, dot);
+
+        dot = warp_reduce_sum(dot);
+        if (lane_id == 0) smem_warp[warp_id] = dot;
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        float partial = (lane_id < K_WARPS) ? smem_warp[lane_id] : 0.0f;
+        float total = warp_reduce_sum(partial);
+        if (lane_id == 0) smem_coeff = total * scale;
+    }
+    __syncthreads();
+
+    if (warp_id < N_WARPS) {
+        const float coeff = smem_coeff;
+        Bf16x8 o0, o1;
+        o0.raw = *reinterpret_cast<const uint4*>(out_in + out_in_base + col0);
+        o1.raw = *reinterpret_cast<const uint4*>(out_in + out_in_base + col1);
+        float4 b0_lo = *reinterpret_cast<const float4*>(b_vec + col0);
+        float4 b0_hi = *reinterpret_cast<const float4*>(b_vec + col0 + 4);
+        float4 b1_lo = *reinterpret_cast<const float4*>(b_vec + col1);
+        float4 b1_hi = *reinterpret_cast<const float4*>(b_vec + col1 + 4);
+
+        o0.v[0] = __float2bfloat16(__fadd_rn(__bfloat162float(o0.v[0]), __fmul_rn(coeff, b0_lo.x)));
+        o0.v[1] = __float2bfloat16(__fadd_rn(__bfloat162float(o0.v[1]), __fmul_rn(coeff, b0_lo.y)));
+        o0.v[2] = __float2bfloat16(__fadd_rn(__bfloat162float(o0.v[2]), __fmul_rn(coeff, b0_lo.z)));
+        o0.v[3] = __float2bfloat16(__fadd_rn(__bfloat162float(o0.v[3]), __fmul_rn(coeff, b0_lo.w)));
+        o0.v[4] = __float2bfloat16(__fadd_rn(__bfloat162float(o0.v[4]), __fmul_rn(coeff, b0_hi.x)));
+        o0.v[5] = __float2bfloat16(__fadd_rn(__bfloat162float(o0.v[5]), __fmul_rn(coeff, b0_hi.y)));
+        o0.v[6] = __float2bfloat16(__fadd_rn(__bfloat162float(o0.v[6]), __fmul_rn(coeff, b0_hi.z)));
+        o0.v[7] = __float2bfloat16(__fadd_rn(__bfloat162float(o0.v[7]), __fmul_rn(coeff, b0_hi.w)));
+        o1.v[0] = __float2bfloat16(__fadd_rn(__bfloat162float(o1.v[0]), __fmul_rn(coeff, b1_lo.x)));
+        o1.v[1] = __float2bfloat16(__fadd_rn(__bfloat162float(o1.v[1]), __fmul_rn(coeff, b1_lo.y)));
+        o1.v[2] = __float2bfloat16(__fadd_rn(__bfloat162float(o1.v[2]), __fmul_rn(coeff, b1_lo.z)));
+        o1.v[3] = __float2bfloat16(__fadd_rn(__bfloat162float(o1.v[3]), __fmul_rn(coeff, b1_lo.w)));
+        o1.v[4] = __float2bfloat16(__fadd_rn(__bfloat162float(o1.v[4]), __fmul_rn(coeff, b1_hi.x)));
+        o1.v[5] = __float2bfloat16(__fadd_rn(__bfloat162float(o1.v[5]), __fmul_rn(coeff, b1_hi.y)));
+        o1.v[6] = __float2bfloat16(__fadd_rn(__bfloat162float(o1.v[6]), __fmul_rn(coeff, b1_hi.z)));
+        o1.v[7] = __float2bfloat16(__fadd_rn(__bfloat162float(o1.v[7]), __fmul_rn(coeff, b1_hi.w)));
+
+        *reinterpret_cast<uint4*>(out_res + out_res_base + col0) = o0.raw;
+        *reinterpret_cast<uint4*>(out_res + out_res_base + col1) = o1.raw;
+    }
+}
+
 }  // namespace muse_fusions
 
 extern "C" {
@@ -593,6 +711,50 @@ void muse_qknorm_nope(
         0,
         1,
         eps);
+}
+
+void muse_rank1_add_4096_6656(
+    const void* out_in,
+    const void* x_in,
+    const void* a_vec,
+    const void* b_vec,
+    const void* token_scale,
+    void* out_res,
+    int num_tokens,
+    int64_t out_row_stride,
+    cudaStream_t stream) {
+    if (num_tokens <= 0) return;
+    muse_fusions::muse_rank1_add_kernel<4096, 6656><<<num_tokens, 416, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(out_in),
+        static_cast<const __nv_bfloat16*>(x_in),
+        static_cast<const float*>(a_vec),
+        static_cast<const float*>(b_vec),
+        static_cast<const float*>(token_scale),
+        static_cast<__nv_bfloat16*>(out_res),
+        num_tokens,
+        out_row_stride);
+}
+
+void muse_rank1_add_6656_4096(
+    const void* out_in,
+    const void* x_in,
+    const void* a_vec,
+    const void* b_vec,
+    const void* token_scale,
+    void* out_res,
+    int num_tokens,
+    int64_t out_row_stride,
+    cudaStream_t stream) {
+    if (num_tokens <= 0) return;
+    muse_fusions::muse_rank1_add_kernel<6656, 4096><<<num_tokens, 416, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(out_in),
+        static_cast<const __nv_bfloat16*>(x_in),
+        static_cast<const float*>(a_vec),
+        static_cast<const float*>(b_vec),
+        static_cast<const float*>(token_scale),
+        static_cast<__nv_bfloat16*>(out_res),
+        num_tokens,
+        out_row_stride);
 }
 
 }  // extern "C"

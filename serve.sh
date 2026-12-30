@@ -42,6 +42,11 @@ GLP_STEERING="${GLP_STEERING:-${GLP_VECTOR:+1}}"
 GLP_STEERING="${GLP_STEERING:-0}"
 GLP_ALPHA="${GLP_ALPHA:-}"
 GLP_LAYERS="${GLP_LAYERS:-}"
+THINKINGLESS_ADAPTER="${THINKINGLESS_ADAPTER:-}"
+THINKINGLESS="${THINKINGLESS:-${THINKINGLESS_ADAPTER:+1}}"
+THINKINGLESS="${THINKINGLESS:-0}"
+THINKINGLESS_SCALE="${THINKINGLESS_SCALE:-}"
+THINKINGLESS_EFFORTS="${THINKINGLESS_EFFORTS:-}"
 die() { echo "[muse-glimmer] $*" >&2; exit 1; }
 
 kv_offload_size_kind() {
@@ -156,6 +161,14 @@ fi
 if [[ -n "$GLP_LAYERS" ]]; then
   [[ "$GLP_LAYERS" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || die "GLP_LAYERS must be comma-separated layer IDs or a-b spans"
 fi
+[[ "$THINKINGLESS" =~ ^[01]$ ]] || die "THINKINGLESS must be 0 or 1"
+if [[ -n "$THINKINGLESS_SCALE" ]]; then
+  [[ "$THINKINGLESS_SCALE" =~ ^-?([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] || die "THINKINGLESS_SCALE must be a finite decimal number"
+fi
+if [[ -n "$THINKINGLESS_EFFORTS" ]]; then
+  [[ "$THINKINGLESS_EFFORTS" =~ ^(all|(low|medium|high|xhigh)(,(low|medium|high|xhigh))*)$ ]] \
+    || die "THINKINGLESS_EFFORTS must be 'all' or comma-separated efforts from low,medium,high,xhigh"
+fi
 [[ "$PREFIX_CACHE_RETENTION_INTERVAL" =~ ^[0-9]+$ ]] || die "PREFIX_CACHE_RETENTION_INTERVAL must be a non-negative integer in tokens"
 [[ -f "$MODEL_DIR/.installed-revision" && "$(cat "$MODEL_DIR/.installed-revision")" == "$MODEL_REVISION" ]] \
   || die "Run $SCRIPT_DIR/install.sh first (missing model $MODEL_REPO@$MODEL_REVISION)"
@@ -186,6 +199,29 @@ if [[ "$GLP_STEERING" == "1" ]]; then
     fi
     printf '%s  %s\n' "$GLP_SHA256" "$GLP_VECTOR_PATH" | sha256sum --check --strict >/dev/null \
       || die "GLP vector checksum mismatch for $GLP_VECTOR_PATH (expected $GLP_SHA256)"
+  fi
+fi
+
+THINKINGLESS_ADAPTER_PATH=""
+if [[ "$THINKINGLESS" == "1" ]]; then
+  if [[ -n "$THINKINGLESS_ADAPTER" ]]; then
+    [[ -f "$THINKINGLESS_ADAPTER" ]] || die "THINKINGLESS_ADAPTER file not found: $THINKINGLESS_ADAPTER"
+    THINKINGLESS_ADAPTER_PATH="$(cd "$(dirname "$THINKINGLESS_ADAPTER")" && pwd)/$(basename "$THINKINGLESS_ADAPTER")"
+  else
+    THINKINGLESS_ADAPTER_PATH="$THINKINGLESS_DIR/$THINKINGLESS_FILENAME"
+    if [[ ! -f "$THINKINGLESS_DIR/.installed-revision" || "$(cat "$THINKINGLESS_DIR/.installed-revision")" != "$THINKINGLESS_REVISION" || ! -f "$THINKINGLESS_ADAPTER_PATH" ]]; then
+      if [[ -z "${HF_TOKEN:-}" && -f "$HOME/.cache/huggingface/token" ]]; then
+        HF_TOKEN="$(tr -d '\r\n' < "$HOME/.cache/huggingface/token")"
+        export HF_TOKEN
+      fi
+      mkdir -p "$THINKINGLESS_DIR"
+      echo "[muse-glimmer] fetching $THINKINGLESS_REPO@$THINKINGLESS_REVISION ($THINKINGLESS_FILENAME) into $THINKINGLESS_DIR" >&2
+      docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp ${HF_TOKEN:+-e HF_TOKEN} \
+        -v "$THINKINGLESS_DIR:/model" -v "$SCRIPT_DIR/scripts/fetch_model.py:/opt/fetch_model.py:ro" \
+        --entrypoint python3 "$IMAGE" -I /opt/fetch_model.py "$THINKINGLESS_REPO" "$THINKINGLESS_REVISION" /model "$THINKINGLESS_FILENAME" >&2
+    fi
+    printf '%s  %s\n' "$THINKINGLESS_SHA256" "$THINKINGLESS_ADAPTER_PATH" | sha256sum --check --strict >/dev/null \
+      || die "Thinkingless adapter checksum mismatch for $THINKINGLESS_ADAPTER_PATH (expected $THINKINGLESS_SHA256)"
   fi
 fi
 
@@ -297,23 +333,38 @@ if [[ -n "$PYTORCH_CUDA_ALLOC_CONF" ]]; then
   DOCKER_ENV+=(-e PYTORCH_CUDA_ALLOC_CONF="$PYTORCH_CUDA_ALLOC_CONF")
 fi
 
+_CACHE_SUFFIX=""
 if [[ "$GLP_STEERING" == "1" ]]; then
   DOCKER_VOLUMES+=(-v "$GLP_VECTOR_PATH:/models/glp.gguf:ro")
-  _GLP_CACHE="/root/.cache/vllm-glp"
-  [[ "$SM120_FUSIONS" == "0" ]] && _GLP_CACHE="/root/.cache/vllm-glp-nofuse"
-  DOCKER_ENV+=(
-    -e VLLM_CACHE_ROOT="$_GLP_CACHE"
-    -e VLLM_MUSE_GLP_PATH=/models/glp.gguf
-  )
+  _CACHE_SUFFIX+="-glp"
+  DOCKER_ENV+=(-e VLLM_MUSE_GLP_PATH=/models/glp.gguf)
   if [[ -n "$GLP_ALPHA" ]]; then
     DOCKER_ENV+=(-e VLLM_MUSE_GLP_ALPHA="$GLP_ALPHA")
   fi
   if [[ -n "$GLP_LAYERS" ]]; then
     DOCKER_ENV+=(-e VLLM_MUSE_GLP_LAYERS="$GLP_LAYERS")
   fi
-elif [[ "$SM120_FUSIONS" == "0" ]]; then
-  # Isolate the AOT compile cache when toggling compile-time fusion branches.
-  DOCKER_ENV+=(-e VLLM_CACHE_ROOT=/root/.cache/vllm-nofuse)
+fi
+
+if [[ "$THINKINGLESS" == "1" ]]; then
+  DOCKER_VOLUMES+=(-v "$THINKINGLESS_ADAPTER_PATH:/models/thinkingless.safetensors:ro")
+  _CACHE_SUFFIX+="-tl"
+  DOCKER_ENV+=(-e VLLM_MUSE_THINKINGLESS_PATH=/models/thinkingless.safetensors)
+  if [[ -n "$THINKINGLESS_SCALE" ]]; then
+    DOCKER_ENV+=(-e VLLM_MUSE_THINKINGLESS_SCALE="$THINKINGLESS_SCALE")
+  fi
+  if [[ -n "$THINKINGLESS_EFFORTS" ]]; then
+    DOCKER_ENV+=(-e VLLM_MUSE_THINKINGLESS_EFFORTS="$THINKINGLESS_EFFORTS")
+  fi
+fi
+
+if [[ "$SM120_FUSIONS" == "0" ]]; then
+  _CACHE_SUFFIX+="-nofuse"
+fi
+
+if [[ -n "$_CACHE_SUFFIX" ]]; then
+  # Isolate the AOT compile cache when toggling compile-time graph branches.
+  DOCKER_ENV+=(-e VLLM_CACHE_ROOT="/root/.cache/vllm$_CACHE_SUFFIX")
 fi
 
 DFLASH_SAMPLE_METHOD="${DFLASH_SAMPLE_METHOD:-probabilistic}"

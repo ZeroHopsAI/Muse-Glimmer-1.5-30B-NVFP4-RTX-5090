@@ -33,9 +33,15 @@ class LauncherTests(unittest.TestCase):
                     "run --rm")
                         if [[ "$*" == *"/opt/fetch_model.py"* ]]; then
                             echo "$*" >> "$HOME/fetched"
-                            mkdir -p "$GLP_DIR"
-                            printf '%s' "${TEST_FETCH_PAYLOAD:-}" > "$GLP_DIR/$GLP_FILENAME"
-                            printf '%s\\n' "$GLP_REVISION" > "$GLP_DIR/.installed-revision"
+                            if [[ "$*" == *"$THINKINGLESS_REPO"* ]]; then
+                                mkdir -p "$THINKINGLESS_DIR/$(dirname "$THINKINGLESS_FILENAME")"
+                                printf '%s' "${TEST_TL_PAYLOAD:-}" > "$THINKINGLESS_DIR/$THINKINGLESS_FILENAME"
+                                printf '%s\\n' "$THINKINGLESS_REVISION" > "$THINKINGLESS_DIR/.installed-revision"
+                            else
+                                mkdir -p "$GLP_DIR"
+                                printf '%s' "${TEST_FETCH_PAYLOAD:-}" > "$GLP_DIR/$GLP_FILENAME"
+                                printf '%s\\n' "$GLP_REVISION" > "$GLP_DIR/.installed-revision"
+                            fi
                         else
                             printf '%s\\0' "$@"
                         fi ;;
@@ -503,3 +509,68 @@ class LauncherTests(unittest.TestCase):
         self.launch(fail="GLP_ALPHA", GLP_STEERING="1", GLP_ALPHA="nan")
         self.launch(fail="GLP_LAYERS", GLP_STEERING="1", GLP_LAYERS="4..51")
         self.launch(fail="GLP_VECTOR file not found", GLP_VECTOR=str(home / "missing.gguf"))
+
+    def test_thinkingless_auto_download_custom_adapter_and_glp_coexistence(self):
+        home = Path(self.env["HOME"])
+        payload = "synthetic-thinkingless-safetensors"
+        sha = hashlib.sha256(payload.encode()).hexdigest()
+        sha_stub = home / "sha256sum"
+        sha_stub.write_text(
+            "#!/bin/bash\nset -eu\n"
+            f'read -r expected file; actual=$(/usr/bin/sha256sum "$file" | cut -d" " -f1)\n'
+            f'[[ "$actual" == "{sha}" || "$actual" == "$expected" ]] || exit 1\n'
+        )
+        sha_stub.chmod(0o755)
+
+        args = self.launch(
+            THINKINGLESS="1",
+            TEST_TL_PAYLOAD=payload,
+            THINKINGLESS_SCALE="0.75",
+        )
+        fetched = home / "fetched"
+        self.assertTrue(fetched.exists())
+        self.assertIn("Ash-Eriga/Muse-Glimmer-1.5-30B-Thinkingless", fetched.read_text())
+        self.assertIn("adapters/peft/adapter_model.safetensors", fetched.read_text())
+        self.assertIn("VLLM_CACHE_ROOT=/root/.cache/vllm-tl", args)
+        self.assertIn("VLLM_MUSE_THINKINGLESS_PATH=/models/thinkingless.safetensors", args)
+        self.assertIn("VLLM_MUSE_THINKINGLESS_SCALE=0.75", args)
+        self.assertEqual(sum(v.endswith(":ro") for v in args), 3)
+
+        # Second launch reuses installed adapter with no download
+        fetched.unlink()
+        args2 = self.launch(THINKINGLESS="1")
+        self.assertFalse(fetched.exists())
+        self.assertIn("VLLM_MUSE_THINKINGLESS_PATH=/models/thinkingless.safetensors", args2)
+        self.assertFalse(any(a.startswith("VLLM_MUSE_THINKINGLESS_SCALE=") for a in args2))
+
+        # Coexistence with GLP_STEERING isolates cache root cleanly
+        custom_glp = home / "custom.gguf"
+        custom_glp.write_bytes(b"GGUF")
+        args_both = self.launch(THINKINGLESS="1", GLP_VECTOR=str(custom_glp))
+        self.assertIn("VLLM_CACHE_ROOT=/root/.cache/vllm-glp-tl", args_both)
+        self.assertIn("VLLM_MUSE_GLP_PATH=/models/glp.gguf", args_both)
+        self.assertIn("VLLM_MUSE_THINKINGLESS_PATH=/models/thinkingless.safetensors", args_both)
+        self.assertEqual(sum(v.endswith(":ro") for v in args_both), 4)
+
+        # Checksum mismatch rejects tampered adapter
+        sha_stub.unlink()
+        self.launch(fail="checksum mismatch", THINKINGLESS="1")
+
+        # Custom THINKINGLESS_ADAPTER implicitly enables Thinkingless
+        custom_tl = home / "custom.safetensors"
+        custom_tl.write_bytes(b"ST")
+        args_custom = self.launch(THINKINGLESS_ADAPTER=str(custom_tl))
+        self.assertIn(f"{custom_tl}:/models/thinkingless.safetensors:ro", args_custom)
+        self.assertIn("VLLM_CACHE_ROOT=/root/.cache/vllm-tl", args_custom)
+
+        # Explicit THINKINGLESS=0 overrides THINKINGLESS_ADAPTER
+        args_off = self.launch(THINKINGLESS="0", THINKINGLESS_ADAPTER=str(custom_tl))
+        self.assertFalse(any(a.startswith("VLLM_MUSE_THINKINGLESS_") for a in args_off))
+
+        # Invalid options fail before docker
+        self.launch(fail="THINKINGLESS must be 0 or 1", THINKINGLESS="yes")
+        self.launch(fail="THINKINGLESS_SCALE", THINKINGLESS="1", THINKINGLESS_SCALE="nan")
+        self.launch(fail="THINKINGLESS_EFFORTS", THINKINGLESS="1", THINKINGLESS_EFFORTS="ultra")
+        self.launch(fail="THINKINGLESS_ADAPTER file not found", THINKINGLESS_ADAPTER=str(home / "missing.safetensors"))
+        args_eff = self.launch(THINKINGLESS_ADAPTER=str(custom_tl), THINKINGLESS_EFFORTS="all")
+        self.assertIn("VLLM_MUSE_THINKINGLESS_EFFORTS=all", args_eff)
